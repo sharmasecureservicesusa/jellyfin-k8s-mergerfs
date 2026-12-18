@@ -44,6 +44,27 @@ spec:
           env:
             - name: TZ
               value: {{ .Values.timezone | quote }}
+            # Env-only rclone config lives on the CONTAINER, not just in the
+            # entrypoint process: rclone CLI run via kubectl exec needs it too.
+            - name: RCLONE_CONFIG_S4_TYPE
+              value: s3
+            - name: RCLONE_CONFIG_S4_PROVIDER
+              value: Mega
+            - name: RCLONE_CONFIG_S4_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "jellyfin-media.storageSecretName" . }}
+                  key: S4_ACCESS_KEY
+            - name: RCLONE_CONFIG_S4_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "jellyfin-media.storageSecretName" . }}
+                  key: S4_SECRET_KEY
+            - name: RCLONE_CONFIG_S4_ENDPOINT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "jellyfin-media.storageSecretName" . }}
+                  key: S4_ENDPOINT_URL
             - name: TELDRIVE_ENABLED
               value: {{ .Values.teldrive.enabled | quote }}
             - name: TELEDRIVE_API_HOST

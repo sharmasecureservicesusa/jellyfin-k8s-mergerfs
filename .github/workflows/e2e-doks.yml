@@ -389,6 +389,7 @@ jobs:
           # shellcheck disable=SC2016  # ${S4_MEDIA_BUCKET} resolves inside the pod
           count="$(kubectl exec -n "$NS" "$pod" -c storage -- sh -c 'rclone lsf "s4:${S4_MEDIA_BUCKET}" --max-depth 1 | head -n 100' | wc -l)"
           printf 'S4 top-level entries visible through rclone: %s\n' "$count"
+          [ "$count" -gt 0 ] || { echo "::error::rclone listed no S4 entries (vacuous S4 checks would hide a broken mount)"; exit 1; }
           printf 'Mounts: ext4 disk, fuse.rclone S4, fuse.mergerfs /mnt/media + /media\tPASS\n' >> "$DIAG/status.tsv"
           # Every S4 entry must also be visible in the merged view.
           # shellcheck disable=SC2016  # $vars belong to the pod's shell, not this one

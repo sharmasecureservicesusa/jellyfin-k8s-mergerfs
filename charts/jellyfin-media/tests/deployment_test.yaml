@@ -73,6 +73,37 @@ tests:
           path: spec.template.spec.initContainers[0].volumeMounts[1].mountPropagation
           value: Bidirectional
 
+  - it: exposes env-only S4 rclone config on the storage container
+    set:
+      localDisk.nodeHostname: ci-node
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: RCLONE_CONFIG_S4_TYPE
+            value: s3
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: RCLONE_CONFIG_S4_PROVIDER
+            value: Mega
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: RCLONE_CONFIG_S4_ACCESS_KEY_ID
+            valueFrom:
+              secretKeyRef:
+                name: jf-storage
+                key: S4_ACCESS_KEY
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: RCLONE_CONFIG_S4_ENDPOINT
+            valueFrom:
+              secretKeyRef:
+                name: jf-storage
+                key: S4_ENDPOINT_URL
+
   - it: passes teldrive and mergerfs settings through the environment
     set:
       localDisk.nodeHostname: ci-node
