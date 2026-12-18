@@ -1,0 +1,244 @@
+name: Cleanup DOKS
+
+# Standalone, idempotent sweep of paid DigitalOcean resources left by an
+# E2E DOKS run. workflow_run cannot be used here: CI -> Publish -> E2E DOKS
+# already reaches GitHub's three-level workflow_run chain limit, so the
+# automatic post-run sweep lives in e2e-doks.yml's cleanup job instead.
+on:
+  workflow_dispatch:
+    inputs:
+      cluster:
+        description: Exact cluster name to delete (empty -> all jf-doks-e2e-* clusters)
+        type: string
+        required: false
+        default: ""
+      purge_all_billable:
+        description: Also delete all billable leftovers account-wide, not just E2E-owned ones
+        type: boolean
+        required: false
+        default: false
+      dry_run:
+        description: Report deletions without deleting anything
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: doks-cleanup
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CLUSTER_PREFIX: jf-doks-e2e-
+  DOCTL_INTERACTIVE: false
+
+jobs:
+  cleanup:
+    name: Delete clusters, unattached volumes and billable leftovers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Resolve and mask DigitalOcean token
+        env:
+          CANDIDATE_DOCTL_API_KEY: ${{ secrets.DOCTL_API_KEY }}
+          CANDIDATE_DIGITALOCEAN_ACCESS_TOKEN: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+          CANDIDATE_DO_API_TOKEN: ${{ secrets.DO_API_TOKEN }}
+          CANDIDATE_DO_TOKEN: ${{ secrets.DO_TOKEN }}
+        run: |
+          set -euo pipefail
+          do_token=""
+          for candidate in "$CANDIDATE_DOCTL_API_KEY" "$CANDIDATE_DIGITALOCEAN_ACCESS_TOKEN" \
+                           "$CANDIDATE_DO_API_TOKEN" "$CANDIDATE_DO_TOKEN"; do
+            if [ -n "$candidate" ]; then do_token=$candidate; break; fi
+          done
+          if [ -z "$do_token" ]; then
+            echo "::error::No DigitalOcean API token found; set one of DOCTL_API_KEY, DIGITALOCEAN_ACCESS_TOKEN, DO_API_TOKEN, DO_TOKEN as an org secret"
+            exit 1
+          fi
+          echo "::add-mask::$do_token"
+          printf 'DIGITALOCEAN_ACCESS_TOKEN=%s\n' "$do_token" >> "$GITHUB_ENV"
+          echo "DigitalOcean token resolved (presence only)"
+
+      - name: Set up doctl
+        uses: digitalocean/action-doctl@3cb3953159719656269e044e0e24ca16dd2a690f # v2.5.2
+        with:
+          token: ${{ env.DIGITALOCEAN_ACCESS_TOKEN }}
+
+      - name: Inventory billable resources
+        env:
+          EXACT_CLUSTER: ${{ github.event.inputs.cluster || '' }}
+          PURGE_ALL: ${{ github.event.inputs.purge_all_billable || 'false' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+          doctl account get -o json | jq -e . >/dev/null
+          echo "doctl authenticated"
+          mkdir -p diag
+          doctl kubernetes cluster list -o json > diag/clusters.json || echo '[]' > diag/clusters.json
+          doctl compute volume list -o json > diag/volumes.json || echo '[]' > diag/volumes.json
+          doctl compute droplet list -o json > diag/droplets.json || echo '[]' > diag/droplets.json
+          doctl compute load-balancer list -o json > diag/load-balancers.json || echo '[]' > diag/load-balancers.json
+          doctl compute snapshot list -o json > diag/snapshots.json || echo '[]' > diag/snapshots.json
+          doctl compute reserved-ip list -o json > diag/reserved-ips.json || echo '[]' > diag/reserved-ips.json
+          for f in diag/*.json; do
+            jq -e 'type == "array"' "$f" >/dev/null || echo '[]' > "$f"
+          done
+          {
+            echo "## DOKS cleanup inventory"
+            echo ""
+            echo "| Resource | Count |"
+            echo "|---|---|"
+            for f in diag/*.json; do printf '| %s | %s |\n' "$(basename "$f" .json)" "$(jq 'length' "$f")"; done
+            echo ""
+            echo "| Option | Value |"
+            echo "|---|---|"
+            printf '| exact cluster | %s |\n' "${EXACT_CLUSTER:-<all prefixed>}"
+            printf '| purge_all_billable | %s |\n' "$PURGE_ALL"
+            printf '| dry_run | %s |\n' "$DRY_RUN"
+            echo ""
+            echo "| Resource | Action | Status |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete E2E clusters (and all clusters when purge_all=true)
+        env:
+          EXACT_CLUSTER: ${{ github.event.inputs.cluster || '' }}
+          PURGE_ALL: ${{ github.event.inputs.purge_all_billable || 'false' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$EXACT_CLUSTER" ]; then
+            targets="$(jq -r --arg n "$EXACT_CLUSTER" '.[] | select(.name == $n) | .name' diag/clusters.json)"
+          elif [ "$PURGE_ALL" = true ]; then
+            targets="$(jq -r '.[].name' diag/clusters.json)"
+          else
+            targets="$(jq -r --arg p "$CLUSTER_PREFIX" '.[] | select(.name | startswith($p)) | .name' diag/clusters.json)"
+          fi
+          if [ -z "$targets" ]; then echo "No clusters to delete"; fi
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            if [ "$DRY_RUN" = true ]; then
+              printf '| cluster %s | dry-run delete | SKIPPED |\n' "$name" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            doctl kubernetes cluster delete "$name" --dangerous --interactive=false
+            gone=false
+            for _ in $(seq 1 60); do
+              if ! doctl kubernetes cluster get "$name" >/dev/null 2>&1; then gone=true; break; fi
+              sleep 10
+            done
+            if [ "$gone" = true ]; then
+              printf '| cluster %s | delete --dangerous | PASS |\n' "$name" >> "$GITHUB_STEP_SUMMARY"
+            else
+              printf '| cluster %s | delete --dangerous | FAIL |\n' "$name" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::cluster $name still exists after bounded wait"
+              exit 1
+            fi
+          done <<< "$targets"
+
+      - name: Delete ALL unattached block storage volumes
+        env:
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+          # Genuinely unattached volumes: droplet_ids empty, null or absent.
+          targets="$(jq -r '.[] | select((.droplet_ids // []) | length == 0) | .id' diag/volumes.json)"
+          count=0
+          if [ -z "$targets" ]; then echo "No unattached volumes"; fi
+          while IFS= read -r id; do
+            [ -n "$id" ] || continue
+            count=$((count + 1))
+            if [ "$DRY_RUN" = true ]; then
+              printf '| unattached volume %s | dry-run delete | SKIPPED |\n' "$id" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            if doctl compute volume delete "$id" --force --interactive=false; then
+              printf '| unattached volume %s | delete --force | PASS |\n' "$id" >> "$GITHUB_STEP_SUMMARY"
+            else
+              printf '| unattached volume %s | delete --force | WARN |\n' "$id" >> "$GITHUB_STEP_SUMMARY"
+              echo "::warning::could not delete volume $id (check the DigitalOcean control panel)"
+            fi
+          done <<< "$targets"
+          printf 'Unattached volumes selected for deletion: %s\n' "$count"
+
+      - name: Delete E2E-owned billable leftovers (or all when purge_all=true)
+        env:
+          PURGE_ALL: ${{ github.event.inputs.purge_all_billable || 'false' }}
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+          # E2E-owned: name or tags reference jf-doks-e2e-* / a k8s cluster UUID;
+          # DOKS droplets and LBs carry k8s tags. purge_all=true widens to all.
+          owned() {
+            if [ "$PURGE_ALL" = true ]; then jq -r '.[].id // .[].ip' "$1"; return; fi
+            jq -r --arg p "$CLUSTER_PREFIX" '
+              .[] | select(
+                ((.name // "") | contains($p)) or
+                ((.tags // []) | tostring | contains($p)) or
+                (((.tags // []) | tostring | contains("k8s")) and ((.name // "") | contains("pool")))
+              ) | .id // .ip' "$1"
+          }
+          delete_kind() {
+            dk_cmd=$1
+            dk_file=$2
+            dk_ids="$(owned "$dk_file")"
+            while IFS= read -r id; do
+              [ -n "$id" ] || continue
+              if [ "$DRY_RUN" = true ]; then
+                printf '| %s %s | dry-run delete | SKIPPED |\n' "$dk_cmd" "$id" >> "$GITHUB_STEP_SUMMARY"
+                continue
+              fi
+              # All doctl delete subcommands used here support --force.
+              cmd=(doctl compute "$dk_cmd" delete "$id" --force --interactive=false)
+              if "${cmd[@]}" 2>/dev/null; then
+                printf '| %s %s | delete --force | PASS |\n' "$dk_cmd" "$id" >> "$GITHUB_STEP_SUMMARY"
+              else
+                printf '| %s %s | delete --force | WARN |\n' "$dk_cmd" "$id" >> "$GITHUB_STEP_SUMMARY"
+                echo "::warning::could not delete $dk_cmd $id (best effort; inspect diag/)"
+              fi
+            done <<< "$dk_ids"
+          }
+          delete_kind droplet diag/droplets.json
+          delete_kind load-balancer diag/load-balancers.json
+          delete_kind snapshot diag/snapshots.json
+          delete_kind reserved-ip diag/reserved-ips.json
+
+      - name: Verify no E2E-owned paid resources remain
+        env:
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          PURGE_ALL: ${{ github.event.inputs.purge_all_billable || 'false' }}
+        run: |
+          set -euo pipefail
+          doctl kubernetes cluster list -o json > diag/clusters-after.json || echo '[]' > diag/clusters-after.json
+          doctl compute volume list -o json > diag/volumes-after.json || echo '[]' > diag/volumes-after.json
+          doctl compute load-balancer list -o json > diag/load-balancers-after.json || echo '[]' > diag/load-balancers-after.json
+          doctl compute droplet list -o json > diag/droplets-after.json || echo '[]' > diag/droplets-after.json
+          left_clusters="$(jq -r --arg p "$CLUSTER_PREFIX" '[.[] | select(.name | startswith($p))] | length' diag/clusters-after.json)"
+          left_volumes="$(jq -r '[.[] | select((.droplet_ids // []) | length == 0)] | length' diag/volumes-after.json)"
+          printf 'Remaining E2E clusters: %s; unattached volumes: %s\n' "$left_clusters" "$left_volumes"
+          printf '| verification | remaining E2E clusters: %s, unattached volumes: %s | %s |\n' \
+            "$left_clusters" "$left_volumes" "$([ "$left_clusters" = 0 ] && [ "$left_volumes" = 0 ] && echo PASS || echo FAIL)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$DRY_RUN" = true ]; then
+            echo "::notice::dry-run: no deletions performed; inventory and summary only"
+            exit 0
+          fi
+          [ "$left_clusters" = 0 ] || { echo "::error::E2E clusters still exist (ongoing charges)"; exit 1; }
+          [ "$left_volumes" = 0 ] || { echo "::error::unattached volumes still exist (ongoing charges)"; exit 1; }
+          echo "::notice::DOKS cleanup verified: no E2E clusters or unattached volumes remain"
+
+      - name: Upload cleanup inventory
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: doks-cleanup-inventory-${{ github.run_id }}
+          path: diag/
+          retention-days: 7
+          if-no-files-found: warn

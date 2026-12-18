@@ -358,7 +358,7 @@ exception to GEMINI.md §3's free-tier-only rule. It is always deleted after the
 | Item | Value |
 |---|---|
 | Runner / timeouts | `ubuntu-24.04` only; `e2e` `timeout-minutes: 60`, `cleanup` `timeout-minutes: 15` |
-| Cluster | `jf-doks-e2e-<run_id>-<run_attempt>`, 1 node, HA deliberately off; `doctl` via pinned `digitalocean/action-doctl` v2.5.2 |
+| Cluster | `jf-doks-e2e-<run_id>-<run_attempt>`, 1 node, `--ha=false` explicitly disables the $40/mo HA control plane (DOKS 1.36+ defaults HA on); `doctl` via pinned `digitalocean/action-doctl` v2.5.2 |
 | `workflow_dispatch` inputs | `chart_version` (empty → latest publish / OCI chart version), `region` (default `sfo3`), `size` (default `s-4vcpu-8gb`), `doks_version` (empty → doctl latest), `keep_debug` |
 | Token discovery | Org secret listing is HTTP 403, so `.github/workflows/secrets-probe.yml` reports presence/length only for `DOCTL_API_KEY`, `DIGITALOCEAN_ACCESS_TOKEN`, `DO_API_TOKEN`, `DO_TOKEN`; the first non-empty is used and masked |
 | Node disk prep | Managed nodes have no SSH: a privileged Job runs the real `scripts/prepare-node-disk.sh` from a ConfigMap with `Bidirectional` propagation and a 30 GB ext4 loop file. The only `hostPath` is `/mnt` for node prep; the chart's 30 GB drive remains a `local` PV |
@@ -381,7 +381,10 @@ associated load balancers/volumes/snapshots), verifies deletion, and cleans up o
 with this run's unique cluster name. A separate `cleanup` job (`needs: [e2e]`, `if: always()`,
 `ubuntu-24.04`, 15 min) re-resolves the token and deletes the cluster if it still exists — the safety
 net if the `e2e` job times out or is cancelled. `concurrency` never cancels a run while a paid
-cluster may exist.
+cluster may exist. That cleanup job also runs a **post-run billing sweep**: deletes ALL unattached
+Block Storage volumes (`droplet_ids` empty), E2E-owned droplets, load balancers, snapshots and
+reserved IPs (matched by `jf-doks-e2e-` name/tags), then verifies zero E2E clusters and zero
+unattached volumes remain and fails loudly otherwise.
 
 **Pricing** (DigitalOcean DOKS, verified 17 Nov 2026 at
 https://docs.digitalocean.com/products/kubernetes/details/pricing/): the control plane is free; an
@@ -401,10 +404,26 @@ gh run watch --exit-status
 gh run view <id> --log-failed
 ```
 
-If a run ever leaves a cluster behind, the manual panic cleanup is:
+For a full account-wide sweep (all `jf-doks-e2e-*` clusters, all unattached volumes, and optionally
+**every** remaining billable resource), use `.github/workflows/cleanup-doks.yml`:
+
+```sh
+gh workflow run cleanup-doks.yml                       # E2E-owned + all unattached volumes
+gh workflow run cleanup-doks.yml -f dry_run=true      # inventory only, no deletions
+gh workflow run cleanup-doks.yml -f purge_all_billable=true -f cluster=jf-doks-e2e-<run_id>-1
+```
+
+It inventories clusters, volumes, droplets, load balancers, snapshots and reserved IPs into `diag/`,
+deletes with `doctl ... delete --force` / `doctl kubernetes cluster delete --dangerous`, verifies no
+E2E clusters or unattached volumes remain, and writes a `$GITHUB_STEP_SUMMARY` table. `workflow_run`
+is deliberately not used: `CI` → `Publish` → `E2E DOKS` already reaches GitHub's three-level chain
+limit, so automatic cleanup lives inside the DOKS workflow and this standalone one is the manual
+sweep. Manual panic cleanup for a single cluster:
 
 ```sh
 doctl kubernetes cluster delete jf-doks-e2e-<run_id>-<attempt> --dangerous
+doctl compute volume list -o json | jq -r '.[] | select((.droplet_ids // []) | length == 0) | .id' \
+  | while IFS= read -r id; do doctl compute volume delete "$id" --force; done
 ```
 
 Never print kubeconfigs or tokens while doing this.

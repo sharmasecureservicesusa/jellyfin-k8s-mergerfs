@@ -65,6 +65,7 @@ env:
   GHCR_CHART: oci://ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/charts/jellyfin-media
 
   DIAG: diag
+  CLUSTER_PREFIX: jf-doks-e2e-
   DOCTL_INTERACTIVE: false
 
 jobs:
@@ -167,7 +168,7 @@ jobs:
           create_args=(
             --region "${{ github.event.inputs.region || 'sfo3' }}"
             --size "${{ github.event.inputs.size || 's-4vcpu-8gb' }}"
-            --count 1 --wait --update-kubeconfig
+            --count 1 --wait --update-kubeconfig --ha=false
           )
           if [ -n "$DOKS_VERSION" ]; then create_args+=(--version "$DOKS_VERSION"); fi
           doctl kubernetes cluster create "$CLUSTER" "${create_args[@]}"
@@ -770,3 +771,50 @@ jobs:
           echo "::error::DOKS cluster still exists after bounded wait; check the DigitalOcean control panel to avoid ongoing charges"
           printf '| Cleanup: DOKS cluster deleted | FAIL |\n' >> "$GITHUB_STEP_SUMMARY"
           exit 1
+
+      - name: Delete unattached volumes and E2E-owned billable leftovers
+        if: always()
+        run: |
+          set -euo pipefail
+          # Post-run sweep: the run is done, so unattached volumes are pure cost.
+          doctl compute volume list -o json > /tmp/volumes.json || echo '[]' > /tmp/volumes.json
+          jq -r '.[] | select((.droplet_ids // []) | length == 0) | .id' /tmp/volumes.json | \
+            while IFS= read -r id; do
+              [ -n "$id" ] || continue
+              if doctl compute volume delete "$id" --force --interactive=false; then
+                printf '| Cleanup: unattached volume %s deleted | PASS |\n' "$id" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "::warning::could not delete unattached volume $id"
+              fi
+            done
+          # Other E2E-owned billable resources (tagged or named for this run).
+          for kind in droplet load-balancer snapshot reserved-ip; do
+            doctl compute "$kind" list -o json > "/tmp/$kind.json" || echo '[]' > "/tmp/$kind.json"
+            jq -r --arg p "$CLUSTER_PREFIX" '
+              .[] | select(
+                ((.name // "") | contains($p)) or
+                ((.tags // []) | tostring | contains($p)) or
+                (((.tags // []) | tostring | contains("k8s")) and ((.name // "") | contains("pool")))
+              ) | .id // .ip' "/tmp/$kind.json" | \
+              while IFS= read -r id; do
+                [ -n "$id" ] || continue
+                cmd=(doctl compute "$kind" delete "$id" --force --interactive=false)
+                if "${cmd[@]}"; then
+                  printf '| Cleanup: %s %s deleted | PASS |\n' "$kind" "$id" >> "$GITHUB_STEP_SUMMARY"
+                else
+                  echo "::warning::could not delete $kind $id (best effort)"
+                fi
+              done
+          done
+          # Verify zero E2E-owned clusters and zero unattached volumes remain.
+          doctl kubernetes cluster list -o json > /tmp/clusters-after.json || echo '[]' > /tmp/clusters-after.json
+          doctl compute volume list -o json > /tmp/volumes-after.json || echo '[]' > /tmp/volumes-after.json
+          left_clusters="$(jq -r --arg p "$CLUSTER_PREFIX" '[.[] | select(.name | startswith($p))] | length' /tmp/clusters-after.json)"
+          left_volumes="$(jq -r '[.[] | select((.droplet_ids // []) | length == 0)] | length' /tmp/volumes-after.json)"
+          printf 'Post-run sweep: remaining E2E clusters=%s, unattached volumes=%s\n' "$left_clusters" "$left_volumes"
+          if [ "$left_clusters" != 0 ] || [ "$left_volumes" != 0 ]; then
+            printf '| Cleanup: post-run billing sweep | FAIL |\n' >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::billable resources remain; run workflow cleanup-doks.yml to purge"
+            exit 1
+          fi
+          printf '| Cleanup: post-run billing sweep | PASS |\n' >> "$GITHUB_STEP_SUMMARY"
