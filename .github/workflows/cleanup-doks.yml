@@ -211,6 +211,29 @@ jobs:
           delete_kind snapshot diag/snapshots.json
           delete_kind reserved-ip diag/reserved-ips.json
 
+      - name: Wait for async deletions and re-sweep newly unattached volumes
+        env:
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: |
+          set -euo pipefail
+          # DOKS cluster deletion can release PVC volumes asynchronously; they
+          # become unattached only after the droplet is gone. Re-sweep them.
+          if [ "$DRY_RUN" = true ]; then exit 0; fi
+          for _ in $(seq 1 18); do
+            doctl compute volume list -o json > diag/volumes-poll.json || echo '[]' > diag/volumes-poll.json
+            extra="$(jq -r '.[] | select((.droplet_ids // []) | length == 0) | .id' diag/volumes-poll.json)"
+            while IFS= read -r id; do
+              [ -n "$id" ] || continue
+              if doctl compute volume delete "$id" --force --interactive=false; then
+                printf '| late unattached volume %s | delete --force | PASS |\n' "$id" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done <<< "$extra"
+            doctl compute volume list -o json > diag/volumes-poll-after.json || echo '[]' > diag/volumes-poll-after.json
+            left="$(jq -r '[.[] | select((.droplet_ids // []) | length == 0)] | length' diag/volumes-poll-after.json)"
+            [ "$left" = 0 ] && break
+            sleep 10
+          done
+
       - name: Verify no E2E-owned paid resources remain
         env:
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
@@ -223,6 +246,15 @@ jobs:
           doctl compute droplet list -o json > diag/droplets-after.json || echo '[]' > diag/droplets-after.json
           left_clusters="$(jq -r --arg p "$CLUSTER_PREFIX" '[.[] | select(.name | startswith($p))] | length' diag/clusters-after.json)"
           left_volumes="$(jq -r '[.[] | select((.droplet_ids // []) | length == 0)] | length' diag/volumes-after.json)"
+          if [ "$DRY_RUN" != true ] && [ "$left_volumes" != 0 ]; then
+            # Final bounded poll: DO volume deletion is eventually consistent.
+            for _ in $(seq 1 12); do
+              sleep 10
+              doctl compute volume list -o json > diag/volumes-after.json || echo '[]' > diag/volumes-after.json
+              left_volumes="$(jq -r '[.[] | select((.droplet_ids // []) | length == 0)] | length' diag/volumes-after.json)"
+              [ "$left_volumes" = 0 ] && break
+            done
+          fi
           printf 'Remaining E2E clusters: %s; unattached volumes: %s\n' "$left_clusters" "$left_volumes"
           printf '| verification | remaining E2E clusters: %s, unattached volumes: %s | %s |\n' \
             "$left_clusters" "$left_volumes" "$([ "$left_clusters" = 0 ] && [ "$left_volumes" = 0 ] && echo PASS || echo FAIL)" >> "$GITHUB_STEP_SUMMARY"

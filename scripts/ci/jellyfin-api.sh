@@ -182,7 +182,11 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   [ -z "$MOVIE_ID" ] || break
   sleep 5
 done
-[ -n "$MOVIE_ID" ] || fail "CI movie '$CI_MOVIE_NAME' not indexed within ${SCAN_TIMEOUT}s"
+if [ -z "$MOVIE_ID" ]; then
+  printf 'ERROR: movies indexed after %ss: %s\n' "$SCAN_TIMEOUT" \
+    "$(jq -r '[(.Items[]?.Name) // empty] | join(", ")' "$API_BODY_FILE")" >&2
+  fail "CI movie '$CI_MOVIE_NAME' not indexed within ${SCAN_TIMEOUT}s"
+fi
 pass "library-scan ($CI_MOVIE_NAME)"
 
 # 8. Direct stream: 206 with a non-empty body.
