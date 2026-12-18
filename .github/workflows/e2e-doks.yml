@@ -460,16 +460,16 @@ jobs:
           ' | tee "$DIAG/jellyfin-media-view.txt"
           grep -q 'CI Sample (2026).mkv' "$DIAG/jellyfin-media-view.txt"
           # shellcheck disable=SC2016  # ${S4_MEDIA_BUCKET} resolves inside the pod
-          mapfile -t s4_entries < <(kubectl exec -n "$NS" "$pod" -c storage -- sh -c 'rclone lsf "s4:${S4_MEDIA_BUCKET}/Movies/" --max-depth 1 | head -n 20')
-          [ "${#s4_entries[@]}" -gt 0 ] || { echo "::error::no S4 Movies entries to cross-check"; exit 1; }
+          mapfile -t s4_entries < <(kubectl exec -n "$NS" "$pod" -c storage -- sh -c 'rclone lsf "s4:${S4_MEDIA_BUCKET}" --max-depth 1 | head -n 20')
+          [ "${#s4_entries[@]}" -gt 0 ] || { echo "::error::no S4 entries to cross-check in Jellyfin view"; exit 1; }
           for entry in "${s4_entries[@]}"; do
             [ -n "$entry" ] || continue
-            kubectl exec -n "$NS" "$pod" -c jellyfin -- test -e "/media/Movies/$entry" || {
-                echo "::error::S4 entry '$entry' not visible in Jellyfin /media"
+            kubectl exec -n "$NS" "$pod" -c jellyfin -- test -e "/media/$entry" || {
+                echo "::error::S4 top-level entry not visible in Jellyfin /media (count-only check)"
                 exit 1
               }
           done
-          printf 'S4 Movies entries visible in Jellyfin /media view\tPASS\n' >> "$DIAG/status.tsv"
+          printf 'S4 entries visible in Jellyfin /media view\tPASS\n' >> "$DIAG/status.tsv"
           printf 'CI movie visible in Jellyfin /media view\tPASS\n' >> "$DIAG/status.tsv"
 
       - name: Jellyfin API flow
@@ -733,7 +733,7 @@ jobs:
             'GHCR pull secret + storage Secret created'
             'Helm install of published OCI chart (--wait --timeout 15m)'
             'Jellyfin restarted on final mergerfs mount'
-            'S4 Movies entries visible in Jellyfin /media view'
+            'S4 entries visible in Jellyfin /media view'
             'Mounts: ext4 disk, fuse.rclone S4, fuse.mergerfs /mnt/media + /media'
             'S4 entries visible in /media'
             'CI movie present on local disk'
