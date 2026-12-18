@@ -206,10 +206,10 @@ jobs:
               -f lavfi -i testsrc2=size=640x360:rate=24 \
               -f lavfi -i sine=frequency=440 \
               -t 10 -c:v libx264 -c:a aac \
-              "/media/Movies/CI Sample (2026)/CI Sample (2026).mkv"
+              "/media/Movies/CI Sample (2026)/CI Movie (2026).mkv"
           '
           # Local branch (physical drive) must contain the new file.
-          sudo test -s "$DISK_MOUNT/media/Movies/CI Sample (2026)/CI Sample (2026).mkv"
+          sudo test -s "$DISK_MOUNT/media/Movies/CI Sample (2026)/CI Movie (2026).mkv"
           printf 'CI movie present on local disk\tPASS\n' >> diag/status.tsv
           # Read-only S4 branch must NOT contain it (no secret interpolation).
           # shellcheck disable=SC2016  # ${S4_MEDIA_BUCKET} resolves inside the pod
@@ -304,7 +304,7 @@ jobs:
             sleep 5
           done
           [ -n "$pod" ] && [ "$pod" != "$before" ]
-          sudo test -s "$DISK_MOUNT/media/Movies/CI Sample (2026)/CI Sample (2026).mkv"
+          sudo test -s "$DISK_MOUNT/media/Movies/CI Sample (2026)/CI Movie (2026).mkv"
           kubectl port-forward -n "$NS" "pod/$pod" 8096:8096 >/dev/null 2>&1 &
           pf_pid=$!
           trap 'kill "$pf_pid" 2>/dev/null || true' EXIT

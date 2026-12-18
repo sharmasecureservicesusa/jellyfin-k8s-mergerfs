@@ -419,7 +419,7 @@ jobs:
               -f lavfi -i testsrc2=size=640x360:rate=24 \
               -f lavfi -i sine=frequency=440 \
               -t 10 -c:v libx264 -c:a aac \
-              "/media/Movies/CI Sample (2026)/CI Sample (2026).mkv"
+              "/media/Movies/CI Sample (2026)/CI Movie (2026).mkv"
           '
           # No SSH on managed DOKS nodes: verify on the host through a
           # privileged helper pinned to the same node (hostPath /mnt only).
@@ -430,7 +430,7 @@ jobs:
               nodeSelector: {"kubernetes.io/hostname": $node},
               containers: [{
                 name: "check", image: "alpine:3.21",
-                command: ["/bin/sh", "-c", "test -s \"/host/mnt/jellyfin-disk/media/Movies/CI Sample (2026)/CI Sample (2026).mkv\""],
+                command: ["/bin/sh", "-c", "test -s \"/host/mnt/jellyfin-disk/media/Movies/CI Sample (2026)/CI Movie (2026).mkv\""],
                 securityContext: {privileged: true, runAsUser: 0},
                 volumeMounts: [{name: "host-mnt", mountPath: "/host/mnt"}]
               }],
@@ -458,7 +458,7 @@ jobs:
             ls -l "/media/Movies/CI Sample (2026)"
             ls /media/Movies | head -n 30
           ' | tee "$DIAG/jellyfin-media-view.txt"
-          grep -q 'CI Sample (2026).mkv' "$DIAG/jellyfin-media-view.txt"
+          grep -q 'CI Movie (2026).mkv' "$DIAG/jellyfin-media-view.txt"
           # shellcheck disable=SC2016  # ${S4_MEDIA_BUCKET} resolves inside the pod
           mapfile -t s4_entries < <(kubectl exec -n "$NS" "$pod" -c storage -- sh -c 'rclone lsf "s4:${S4_MEDIA_BUCKET}" --max-depth 1 | head -n 20')
           [ "${#s4_entries[@]}" -gt 0 ] || { echo "::error::no S4 entries to cross-check in Jellyfin view"; exit 1; }
@@ -564,7 +564,7 @@ jobs:
               nodeSelector: {"kubernetes.io/hostname": $node},
               containers: [{
                 name: "check", image: "alpine:3.21",
-                command: ["/bin/sh", "-c", "test -s \"/host/mnt/jellyfin-disk/media/Movies/CI Sample (2026)/CI Sample (2026).mkv\""],
+                command: ["/bin/sh", "-c", "test -s \"/host/mnt/jellyfin-disk/media/Movies/CI Sample (2026)/CI Movie (2026).mkv\""],
                 securityContext: {privileged: true, runAsUser: 0},
                 volumeMounts: [{name: "host-mnt", mountPath: "/host/mnt"}]
               }],
