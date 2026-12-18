@@ -1,0 +1,772 @@
+name: E2E DOKS
+
+# PAID DigitalOcean Kubernetes E2E for the PUBLISHED chart artifact.
+# Chain: CI (push main) -> Publish (GHCR OCI chart + Pages repo) -> E2E DOKS
+# -> delete cluster. Explicitly authorized by the user as an exception to the
+# "free tier only" rule in GEMINI.md §3. Cost note: the DOKS control plane is
+# free but worker nodes (s-4vcpu-8gb, 1 node) are billed per second and any
+# Block Storage volumes per GB-month. No free tier is assumed. The cluster is
+# ALWAYS deleted: once in this job's always() step, and again in the separate
+# cleanup job (the safety net for a timed-out/cancelled e2e job).
+#
+# doctl deletion is non-interactive by DOCTL_INTERACTIVE=false and explicitly
+# destructive with --dangerous (also removes associated LBs/volumes/snapshots).
+on:
+  workflow_dispatch:
+    inputs:
+      chart_version:
+        description: Published chart version to test (empty -> latest publish or OCI chart version)
+        type: string
+        required: false
+        default: ""
+      region:
+        description: DOKS region
+        type: string
+        required: false
+        default: sfo3
+      size:
+        description: DOKS worker node size (paid)
+        type: string
+        required: false
+        default: s-4vcpu-8gb
+      doks_version:
+        description: DOKS Kubernetes version slug (empty -> doctl latest)
+        type: string
+        required: false
+        default: ""
+      keep_debug:
+        description: Keep diagnostic artifacts (does NOT skip paid cluster teardown)
+        type: boolean
+        default: false
+  workflow_run:
+    workflows: ["Publish"]
+    types: [completed]
+    branches: [main]
+
+concurrency:
+  group: doks-e2e-${{ github.event.workflow_run.head_sha || github.sha }}
+  # Never cancel a run while a paid cluster may exist.
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NS: jellyfin
+  RELEASE: jf
+  DISK_MOUNT: /mnt/jellyfin-disk
+  LOOP_FILE: /mnt/jellyfin-disk.img
+  # Deterministic across the e2e and cleanup jobs.
+  CLUSTER: jf-doks-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+  GHCR_CHART: oci://ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/charts/jellyfin-media
+  PAGES_BASE_URL: https://sharmasecureservicesusa.github.io/jellyfin-k8s-mergerfs
+  DIAG: diag
+  DOCTL_INTERACTIVE: false
+
+jobs:
+  e2e:
+    name: DigitalOcean Kubernetes end-to-end
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+
+      # The DigitalOcean token secret name is unknown (org secret listing is
+      # HTTP 403). Resolve the first non-empty candidate, presence-only, and
+      # mask it before writing it to $GITHUB_ENV for the action and doctl CLI.
+      - name: Resolve and mask secrets; initialize status file
+        env:
+          CANDIDATE_DOCTL_API_KEY: ${{ secrets.DOCTL_API_KEY }}
+          CANDIDATE_DIGITALOCEAN_ACCESS_TOKEN: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+          CANDIDATE_DO_API_TOKEN: ${{ secrets.DO_API_TOKEN }}
+          CANDIDATE_DO_TOKEN: ${{ secrets.DO_TOKEN }}
+          S4_ACCESS_KEY: ${{ secrets.S4_ACCESS_KEY }}
+          S4_SECRET_KEY: ${{ secrets.S4_SECRET_KEY }}
+          S4_ENDPOINT_URL: ${{ secrets.S4_ENDPOINT_URL }}
+          S4_MEDIA_BUCKET: ${{ secrets.S4_MEDIA_BUCKET }}
+          TELEGRAM_APP_ID: ${{ secrets.TELEGRAM_APP_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEDRIVE_API_KEY: ${{ secrets.TELEDRIVE_API_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$DIAG"
+          : > "$DIAG/status.tsv"
+          do_token=""
+          for candidate in "$CANDIDATE_DOCTL_API_KEY" "$CANDIDATE_DIGITALOCEAN_ACCESS_TOKEN" \
+                           "$CANDIDATE_DO_API_TOKEN" "$CANDIDATE_DO_TOKEN"; do
+            if [ -n "$candidate" ]; then do_token=$candidate; break; fi
+          done
+          if [ -z "$do_token" ]; then
+            echo "::error::No DigitalOcean API token found; set one of DOCTL_API_KEY, DIGITALOCEAN_ACCESS_TOKEN, DO_API_TOKEN, DO_TOKEN as an org secret"
+            exit 1
+          fi
+          echo "::add-mask::$do_token"
+          printf 'DIGITALOCEAN_ACCESS_TOKEN=%s\n' "$do_token" >> "$GITHUB_ENV"
+          printf 'Resolved DigitalOcean token (presence only)\tPASS\n' >> "$DIAG/status.tsv"
+          # Mask every other secret-derived value before any other step can log it.
+          for v in "$S4_ACCESS_KEY" "$S4_SECRET_KEY" "$S4_ENDPOINT_URL" "$S4_MEDIA_BUCKET" \
+                   "$TELEGRAM_APP_ID" "$TELEGRAM_API_HASH" "$TELEDRIVE_API_KEY"; do
+            if [ -n "$v" ]; then echo "::add-mask::$v"; fi
+          done
+          # Derived hosts/URLs are masked defensively. A missing teldrive key is
+          # only ever a warning, never a job failure.
+          echo "::add-mask::http://$RELEASE-teldrive:8080"
+          {
+            echo "## E2E DOKS checks"
+            echo ""
+            echo "| Check | Status |"
+            echo "|---|---|"
+            echo ""
+            echo "Cost: DOKS control plane is free, worker nodes are billed per second and"
+            echo "volumes per GB-month; no free tier is assumed. The ephemeral cluster is"
+            echo "deleted in \`always()\` and by the cleanup job."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up doctl
+        uses: digitalocean/action-doctl@3cb3953159719656269e044e0e24ca16dd2a690f # v2.5.2
+        with:
+          token: ${{ env.DIGITALOCEAN_ACCESS_TOKEN }}
+
+      - name: Verify doctl authentication
+        run: |
+          set -euo pipefail
+          doctl account get -o json | jq -e . >/dev/null
+          echo "doctl authenticated"
+          printf 'doctl authenticated\tPASS\n' >> "$DIAG/status.tsv"
+
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v3.22.2
+
+      - name: Verify kubectl and Helm
+        run: |
+          set -euo pipefail
+          kubectl version --client
+          helm version
+          printf 'kubectl + Helm v3.22.2 available\tPASS\n' >> "$DIAG/status.tsv"
+
+      # PAID cluster. --ha is deliberately omitted (HA control plane costs
+      # $40/mo); doctl uses its latest supported Kubernetes version by default.
+      - name: Create DOKS cluster (paid)
+        env:
+          DOKS_VERSION: ${{ github.event.inputs.doks_version || '' }}
+        run: |
+          set -euo pipefail
+          create_args=(
+            --region "${{ github.event.inputs.region || 'sfo3' }}"
+            --size "${{ github.event.inputs.size || 's-4vcpu-8gb' }}"
+            --count 1 --wait --update-kubeconfig
+          )
+          if [ -n "$DOKS_VERSION" ]; then create_args+=(--version "$DOKS_VERSION"); fi
+          doctl kubernetes cluster create "$CLUSTER" "${create_args[@]}"
+          # Never print the kubeconfig; only save it for kubectl/helm.
+          doctl kubernetes cluster kubeconfig save "$CLUSTER"
+          kubectl get nodes -o wide
+          kubectl wait --for=condition=Ready nodes --all --timeout=10m
+          node_hostname="$(kubectl get nodes -o jsonpath='{.items[0].metadata.labels.kubernetes\.io/hostname}')"
+          kubectl get nodes -o name
+          [ -n "$node_hostname" ] || { echo "::error::could not read node hostname label"; exit 1; }
+          printf 'NODE_HOSTNAME=%s\n' "$node_hostname" >> "$GITHUB_ENV"
+          # Native sidecars need Kubernetes >= 1.29.
+          minor="$(kubectl version -o json | jq -r '.serverVersion.minor' | sed 's/[^0-9].*$//')"
+          [ "$minor" -ge 29 ] || { echo "::error::DOKS Kubernetes minor $minor < 29 (native sidecars unsupported)"; exit 1; }
+          printf 'DOKS cluster provisioned\tPASS\n' >> "$DIAG/status.tsv"
+          printf 'DOKS Kubernetes 1.%s (>= 1.29 for native sidecars)\tPASS\n' "$minor" >> "$DIAG/status.tsv"
+
+      # Managed DOKS nodes have no SSH. Run the actual unattended disk-prep
+      # script in a privileged bootstrap Job: /mnt is the ONLY hostPath here,
+      # for node preparation. The chart's 30 GB drive is still a `local` PV.
+      - name: Prepare 30 GB ext4 drive on the DOKS node
+        run: |
+          set -euo pipefail
+          kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+          kubectl create configmap jf-disk-prep -n "$NS" \
+            --from-file=prepare-node-disk.sh=scripts/prepare-node-disk.sh \
+            --dry-run=client -o yaml | kubectl apply -f -
+          kubectl apply -f - <<EOF
+          apiVersion: batch/v1
+          kind: Job
+          metadata:
+            name: jf-disk-prep
+            namespace: $NS
+          spec:
+            backoffLimit: 1
+            template:
+              spec:
+                restartPolicy: Never
+                serviceAccountName: default
+                hostPID: true
+                nodeSelector:
+                  kubernetes.io/hostname: "$NODE_HOSTNAME"
+                containers:
+                  - name: prep
+                    image: alpine:3.21
+                    command: ["/bin/sh", "-c"]
+                    args:
+                      - |
+                        set -eu
+                        apk add --no-cache e2fsprogs util-linux bash findmnt coreutils
+                        bash /scripts/prepare-node-disk.sh --loop-file /host/mnt/jellyfin-disk.img --size 30G --format --mount-point /host/mnt/jellyfin-disk
+                        findmnt -no FSTYPE -T /host/mnt/jellyfin-disk
+                        df -BG --output=size /host/mnt/jellyfin-disk
+                    securityContext:
+                      privileged: true
+                      runAsUser: 0
+                    volumeMounts:
+                      - name: host-mnt
+                        mountPath: /host/mnt
+                        mountPropagation: Bidirectional
+                      - name: prep-script
+                        mountPath: /scripts
+                volumes:
+                  - name: host-mnt
+                    hostPath:
+                      path: /mnt
+                  - name: prep-script
+                    configMap:
+                      name: jf-disk-prep
+                      defaultMode: 493
+          EOF
+          kubectl wait --for=condition=Complete job/jf-disk-prep -n "$NS" --timeout=10m
+          kubectl logs -n "$NS" job/jf-disk-prep > "$DIAG/disk-prep.txt" 2>&1
+          grep -q ext4 "$DIAG/disk-prep.txt"
+          size_g="$(awk '/^[0-9]+G$/ {gsub(/G/, "", $1); print $1; exit}' "$DIAG/disk-prep.txt")"
+          if [ -z "$size_g" ] || [ "$size_g" -lt 29 ]; then
+            echo "::error::disk is ${size_g}G, expected >= 29G"
+            exit 1
+          fi
+          printf '30 GB ext4 loop disk on the DOKS node (%s G)\tPASS\n' "$size_g" >> "$DIAG/status.tsv"
+
+      - name: GHCR auth and Kubernetes Secrets
+        env:
+          S4_ACCESS_KEY: ${{ secrets.S4_ACCESS_KEY }}
+          S4_SECRET_KEY: ${{ secrets.S4_SECRET_KEY }}
+          S4_ENDPOINT_URL: ${{ secrets.S4_ENDPOINT_URL }}
+          S4_MEDIA_BUCKET: ${{ secrets.S4_MEDIA_BUCKET }}
+          TELEDRIVE_API_KEY: ${{ secrets.TELEDRIVE_API_KEY }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$GHCR_TOKEN"
+          # GITHUB_TOKEN (auto-masked) is piped to stdin, never printed.
+          printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io -u "$GHCR_USER" --password-stdin
+          # DOKS must be able to pull the PRIVATE GHCR storage image.
+          kubectl create secret docker-registry ghcr-auth -n "$NS" \
+            --docker-server=ghcr.io --docker-username="$GHCR_USER" --docker-password="$GHCR_TOKEN" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          args=(
+            --from-literal="S4_ACCESS_KEY=$S4_ACCESS_KEY"
+            --from-literal="S4_SECRET_KEY=$S4_SECRET_KEY"
+            --from-literal="S4_ENDPOINT_URL=$S4_ENDPOINT_URL"
+            --from-literal="S4_MEDIA_BUCKET=$S4_MEDIA_BUCKET"
+          )
+          if [ -n "${TELEDRIVE_API_KEY:-}" ]; then
+            args+=(--from-literal="TELEDRIVE_API_KEY=$TELEDRIVE_API_KEY")
+          fi
+          kubectl create secret generic jellyfin-storage -n "$NS" --dry-run=client -o yaml "${args[@]}" | kubectl apply -f -
+          # S4_ENDPOINT_URL is a host only, no https:// scheme; rclone adds it.
+          printf 'GHCR pull secret + storage Secret created\tPASS\n' >> "$DIAG/status.tsv"
+
+      - name: Resolve published chart version
+        env:
+          DISPATCH_CHART_VERSION: ${{ github.event.inputs.chart_version || '' }}
+          PUBLISH_RUN_NUMBER: ${{ github.event.workflow_run.run_number || '' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$DISPATCH_CHART_VERSION" ]; then
+            chart_version=$DISPATCH_CHART_VERSION
+          elif [ -n "$PUBLISH_RUN_NUMBER" ]; then
+            # publish.yml computes 0.1.$GITHUB_RUN_NUMBER of its own run.
+            chart_version="0.1.$PUBLISH_RUN_NUMBER"
+          else
+            mkdir -p dist
+            helm pull "$GHCR_CHART" --destination dist
+            chart_pkg="$(find dist -maxdepth 1 -name 'jellyfin-media-*.tgz' -print -quit)"
+            [ -n "$chart_pkg" ] || { echo "::error::no OCI chart artifact pulled"; exit 1; }
+            chart_version="$(helm show chart "$chart_pkg" | sed -n 's/^version: *//p' | head -n 1)"
+            [ -n "$chart_version" ] || { echo "::error::cannot read chart version from artifact"; exit 1; }
+          fi
+          printf 'CHART_VERSION=%s\n' "$chart_version" >> "$GITHUB_ENV"
+          printf 'Published chart version: %s\n' "$chart_version"
+          printf 'Published chart version resolved (%s)\tPASS\n' "$chart_version" >> "$DIAG/status.tsv"
+
+      - name: Verify the published OCI chart artifact
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          helm pull "$GHCR_CHART" --version "$CHART_VERSION" --destination dist
+          test -s "dist/jellyfin-media-$CHART_VERSION.tgz"
+          printf 'Published OCI chart artifact exists\tPASS\n' >> "$DIAG/status.tsv"
+
+      - name: Helm upgrade --install (published chart)
+        env:
+          TELEGRAM_APP_ID: ${{ secrets.TELEGRAM_APP_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          set -euo pipefail
+          helm upgrade --install "$RELEASE" "$GHCR_CHART" --version "$CHART_VERSION" \
+            -n "$NS" \
+            --set "localDisk.nodeHostname=$NODE_HOSTNAME" \
+            --set "localDisk.path=$DISK_MOUNT" \
+            --set localDisk.reclaimPolicy=Delete \
+            --set storage.existingSecret=jellyfin-storage \
+            --set imagePullSecrets[0].name=ghcr-auth \
+            --set "teldrive.server.telegram.appId=$TELEGRAM_APP_ID" \
+            --set "teldrive.server.telegram.appHash=$TELEGRAM_API_HASH" \
+            --wait --timeout 15m
+          printf 'Helm install of published OCI chart (--wait --timeout 15m)\tPASS\n' >> "$DIAG/status.tsv"
+
+      - name: Verify mounts and S4 merge
+        run: |
+          set -euo pipefail
+          kubectl get pods -n "$NS"
+          jf_pod() {
+            kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
+              jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1
+          }
+          pod="$(jf_pod)"
+          [ -n "$pod" ]
+          # shellcheck disable=SC2016  # $vars belong to the pod's shell, not this one
+          kubectl exec -n "$NS" "$pod" -c storage -- sh -c '
+            set -eu
+            grep -E " /mnt/disk " /proc/mounts | grep -q ext4
+            grep -E " /mnt/s4 " /proc/mounts | grep -q fuse.rclone
+            grep -E " /mnt/media " /proc/mounts | grep -q fuse.mergerfs
+            df -BG /mnt/disk | awk "NR==2 {gsub(/G/, \"\", \$2); if (\$2 < 29) exit 1}"
+          '
+          kubectl exec -n "$NS" "$pod" -c jellyfin -- sh -c 'grep -E " /media " /proc/mounts | grep -q fuse.mergerfs'
+          # Buckets come from the storage container's own Secret-backed env:
+          # no secret is ever interpolated into a shell string here.
+          # Only the count is logged; the bucket listing itself is never printed.
+          # shellcheck disable=SC2016  # ${S4_MEDIA_BUCKET} resolves inside the pod
+          count="$(kubectl exec -n "$NS" "$pod" -c storage -- sh -c 'rclone lsf "s4:${S4_MEDIA_BUCKET}" --max-depth 1 | head -n 100' | wc -l)"
+          printf 'S4 top-level entries visible through rclone: %s\n' "$count"
+          printf 'Mounts: ext4 disk, fuse.rclone S4, fuse.mergerfs /mnt/media + /media\tPASS\n' >> "$DIAG/status.tsv"
+          # Every S4 entry must also be visible in the merged view.
+          # shellcheck disable=SC2016  # $vars belong to the pod's shell, not this one
+          kubectl exec -n "$NS" "$pod" -c storage -- sh -c '
+            set -eu
+            rclone lsf "s4:${S4_MEDIA_BUCKET}" --max-depth 1 | head -n 100 | while IFS= read -r f; do
+              case "$f" in */) [ -d "/mnt/media/$f" ] || exit 1 ;; *) [ -f "/mnt/media/$f" ] || exit 1 ;; esac
+            done
+          '
+          printf 'S4 entries visible in /media\tPASS\n' >> "$DIAG/status.tsv"
+
+      - name: Write-routing test (local disk only)
+        run: |
+          set -euo pipefail
+          pod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
+            jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1)"
+          [ -n "$pod" ]
+          kubectl exec -n "$NS" "$pod" -c jellyfin -- /bin/sh -c '
+            set -eu
+            mkdir -p "/media/Movies/CI Sample (2026)"
+            /usr/lib/jellyfin-ffmpeg/ffmpeg -hide_banner -loglevel error -y \
+              -f lavfi -i testsrc2=size=640x360:rate=24 \
+              -f lavfi -i sine=frequency=440 \
+              -t 10 -c:v libx264 -c:a aac \
+              "/media/Movies/CI Sample (2026)/CI Sample (2026).mkv"
+          '
+          # No SSH on managed DOKS nodes: verify on the host through a
+          # privileged helper pinned to the same node (hostPath /mnt only).
+          # shellcheck disable=SC2016  # the jq filter's $node is a jq variable, not a shell variable
+          overrides="$(jq -nc --arg node "$NODE_HOSTNAME" '
+            {spec: {
+              hostPID: true,
+              nodeSelector: {"kubernetes.io/hostname": $node},
+              containers: [{
+                name: "check", image: "alpine:3.21",
+                command: ["/bin/sh", "-c", "test -s \"/host/mnt/jellyfin-disk/media/Movies/CI Sample (2026)/CI Sample (2026).mkv\""],
+                securityContext: {privileged: true, runAsUser: 0},
+                volumeMounts: [{name: "host-mnt", mountPath: "/host/mnt"}]
+              }],
+              volumes: [{name: "host-mnt", hostPath: {path: "/mnt"}}]
+            }}')"
+          # No --command override: the check command comes from --overrides.
+          kubectl run "jf-node-check-$GITHUB_RUN_ID" --rm -i --restart=Never -n "$NS" \
+            --overrides="$overrides" --image=alpine:3.21
+          printf 'CI movie present on local disk\tPASS\n' >> "$DIAG/status.tsv"
+          # Read-only S4 branch must NOT contain it (no secret interpolation).
+          # shellcheck disable=SC2016  # ${S4_MEDIA_BUCKET} resolves inside the pod
+          out="$(kubectl exec -n "$NS" "$pod" -c storage -- sh -c 'rclone lsf "s4:${S4_MEDIA_BUCKET}/Movies/CI Sample (2026)/" 2>/dev/null || true')"
+          [ -z "$out" ] || { echo "::error::CI movie unexpectedly appeared in S4"; exit 1; }
+          printf 'CI movie absent from S4 (=NC branch)\tPASS\n' >> "$DIAG/status.tsv"
+
+      - name: Jellyfin API flow
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # Wizard credentials are generated here (never a repo secret) and
+          # passed to the helper, so the persistence step can re-authenticate
+          # without running the wizard a second time.
+          ci_admin_pw="$(openssl rand -base64 24 | tr -d '/+=')"
+          echo "::add-mask::$ci_admin_pw"
+          echo "CI_ADMIN_PASSWORD=$ci_admin_pw" >> "$GITHUB_ENV"
+          pod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
+            jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1)"
+          [ -n "$pod" ]
+          kubectl port-forward -n "$NS" "pod/$pod" 8096:8096 >/dev/null 2>&1 &
+          pf_pid=$!
+          trap 'kill "$pf_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8096/health >/dev/null 2>&1 && break
+            sleep 1
+          done
+          CI_ADMIN_PASSWORD="$ci_admin_pw" bash scripts/ci/jellyfin-api.sh
+          printf 'Jellyfin API: wizard, auth, scan, direct stream, HLS\tPASS\n' >> "$DIAG/status.tsv"
+
+      - name: Teldrive checks
+        env:
+          TELEDRIVE_API_KEY: ${{ secrets.TELEDRIVE_API_KEY }}
+        run: |
+          set -euo pipefail
+          kubectl wait --for=condition=Ready pod \
+            -l "app.kubernetes.io/component=teldrive" -n "$NS" --timeout=5m 2>/dev/null || \
+          kubectl wait --for=condition=Ready pod \
+            -l "app.kubernetes.io/name=teldrive" -n "$NS" --timeout=5m
+          tpod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/component=teldrive" -o jsonpath='{.items[0].metadata.name}')"
+          if [ -z "$tpod" ]; then
+            tpod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/name=teldrive" -o jsonpath='{.items[0].metadata.name}')"
+          fi
+          [ -n "$tpod" ]
+          code="$(kubectl run "teldrive-health-$GITHUB_RUN_ID" --rm -i --restart=Never -n "$NS" \
+            --image=curlimages/curl:8.11.1 --command -- \
+            curl -s -o /dev/null -w '%{http_code}' "http://$RELEASE-teldrive:8080/health/ready")"
+          [ "$code" = 200 ] || { echo "::error::teldrive /health/ready returned $code"; exit 1; }
+          printf 'Teldrive server Ready + /health/ready 200\tPASS\n' >> "$DIAG/status.tsv"
+          if [ -n "${TELEDRIVE_API_KEY:-}" ]; then
+            pod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
+              jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1)"
+            [ -n "$pod" ]
+            kubectl exec -n "$NS" "$pod" -c storage -- sh -c '
+              set -eu
+              grep -E " /mnt/teldrive " /proc/mounts | grep -q fuse.rclone
+              grep -E " /mnt/media " /proc/mounts | grep -q "/mnt/teldrive"
+              rclone-teldrive lsd teldrive: >/dev/null
+            '
+            printf 'Teldrive branch mounted and merged\tPASS\n' >> "$DIAG/status.tsv"
+          else
+            echo "::warning::TELEDRIVE_API_KEY not set — teldrive branch untested (degraded mode verified)"
+            kubectl logs -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -c storage --tail=-1 | grep -qi 'degraded'
+            printf 'Teldrive branch untested (degraded mode verified)\tWARN\n' >> "$DIAG/status.tsv"
+          fi
+
+      - name: Helm test
+        run: |
+          set -euo pipefail
+          helm test "$RELEASE" -n "$NS"
+          printf 'helm test\tPASS\n' >> "$DIAG/status.tsv"
+
+      - name: Persistence test
+        run: |
+          set -euo pipefail
+          jf_pod() {
+            kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
+              jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1
+          }
+          before="$(jf_pod)"
+          [ -n "$before" ]
+          kubectl delete pod -n "$NS" "$before" --wait=true --timeout=5m
+          pod=""
+          for _ in $(seq 1 120); do
+            pod="$(jf_pod)"
+            if [ -n "$pod" ] && [ "$pod" != "$before" ] && \
+               kubectl wait --for=condition=Ready "pod/$pod" -n "$NS" --timeout=10m >/dev/null 2>&1; then break; fi
+            sleep 5
+          done
+          [ -n "$pod" ] && [ "$pod" != "$before" ]
+          # Node-level check (no SSH on DOKS nodes).
+          # shellcheck disable=SC2016  # the jq filter uses $node as a jq variable, not a shell variable
+          overrides="$(jq -nc --arg node "$NODE_HOSTNAME" '
+            {spec: {
+              hostPID: true,
+              nodeSelector: {"kubernetes.io/hostname": $node},
+              containers: [{
+                name: "check", image: "alpine:3.21",
+                command: ["/bin/sh", "-c", "test -s \"/host/mnt/jellyfin-disk/media/Movies/CI Sample (2026)/CI Sample (2026).mkv\""],
+                securityContext: {privileged: true, runAsUser: 0},
+                volumeMounts: [{name: "host-mnt", mountPath: "/host/mnt"}]
+              }],
+              volumes: [{name: "host-mnt", hostPath: {path: "/mnt"}}]
+            }}')"
+          # No --command override: the check command comes from --overrides.
+          kubectl run "jf-node-check-persist-$GITHUB_RUN_ID" --rm -i --restart=Never -n "$NS" \
+            --overrides="$overrides" --image=alpine:3.21
+          kubectl port-forward -n "$NS" "pod/$pod" 8096:8096 >/dev/null 2>&1 &
+          pf_pid=$!
+          trap 'kill "$pf_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 90); do
+            curl -fsS http://127.0.0.1:8096/health >/dev/null 2>&1 && break
+            sleep 1
+          done
+          # The wizard is NOT run again: the surviving /config PVC still holds
+          # ci-admin, so authenticate with the same credentials from the API step.
+          echo "::add-mask::$CI_ADMIN_PASSWORD"
+          auth="$(curl -fsS -X POST http://127.0.0.1:8096/Users/AuthenticateByName \
+            -H 'Content-Type: application/json' \
+            -H "Authorization: MediaBrowser Client=\"ci\", Device=\"gha\", DeviceId=\"gha-$GITHUB_RUN_ID\", Version=\"1.0\"" \
+            --data "$(jq -nc --arg pw "$CI_ADMIN_PASSWORD" '{Username:"ci-admin", Pw:$pw}')")"
+          api_token="$(printf '%s' "$auth" | jq -r '.AccessToken')"
+          if [ -z "$api_token" ] || [ "$api_token" = null ]; then
+            echo "::error::re-authentication failed after restart"
+            exit 1
+          fi
+          echo "::add-mask::$api_token"
+          folders="$(curl -fsS -H "Authorization: MediaBrowser Token=\"$api_token\"" \
+            http://127.0.0.1:8096/Library/VirtualFolders | jq -r 'length')"
+          [ "$folders" -ge 1 ] || { echo "::error::virtual folders missing after restart"; exit 1; }
+          printf 'Virtual folders after restart (no wizard re-run): %s\n' "$folders"
+          printf 'Persistence: movie and virtual folders survive pod restart\tPASS\n' >> "$DIAG/status.tsv"
+
+      - name: Collect diagnostics
+        if: failure()
+        env:
+          S4_ACCESS_KEY: ${{ secrets.S4_ACCESS_KEY }}
+          S4_SECRET_KEY: ${{ secrets.S4_SECRET_KEY }}
+          S4_ENDPOINT_URL: ${{ secrets.S4_ENDPOINT_URL }}
+          S4_MEDIA_BUCKET: ${{ secrets.S4_MEDIA_BUCKET }}
+          TELEGRAM_APP_ID: ${{ secrets.TELEGRAM_APP_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEDRIVE_API_KEY: ${{ secrets.TELEDRIVE_API_KEY }}
+          CANDIDATE_DOCTL_API_KEY: ${{ secrets.DOCTL_API_KEY }}
+          CANDIDATE_DIGITALOCEAN_ACCESS_TOKEN: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+          CANDIDATE_DO_API_TOKEN: ${{ secrets.DO_API_TOKEN }}
+          CANDIDATE_DO_TOKEN: ${{ secrets.DO_TOKEN }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          mkdir -p "$DIAG"
+          : > "$DIAG/kubeconfig-redacted.txt"
+          chmod 600 "$DIAG/kubeconfig-redacted.txt"
+          echo "Kubeconfig content deliberately not collected (size bytes only)." > "$DIAG/kubeconfig-redacted.txt"
+          kubectl get all,pv,pvc -A > "$DIAG/kubectl-get-all.txt" 2>&1 || true
+          kubectl describe pod -A > "$DIAG/describe-pods.txt" 2>&1 || true
+          kubectl get pod -n "$NS" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' > "$DIAG/pods.txt" 2>&1 || true
+          if [ -s "$DIAG/pods.txt" ]; then
+            while IFS= read -r pod; do
+              for c in $(kubectl get pod -n "$NS" "$pod" -o jsonpath='{range .spec.initContainers[*]}{.name}{" "}{end}{range .spec.containers[*]}{.name}{" "}{end}' 2>/dev/null); do
+                kubectl logs -n "$NS" "$pod" -c "$c" --tail=-1 > "$DIAG/logs-$pod-$c.txt" 2>&1 || true
+                kubectl logs -n "$NS" "$pod" -c "$c" --previous --tail=-1 > "$DIAG/logs-$pod-$c-previous.txt" 2>&1 || true
+              done
+            done < "$DIAG/pods.txt"
+          fi
+          # Cluster/volume state, no kubeconfig or secret values.
+          doctl kubernetes cluster get "$CLUSTER" > "$DIAG/doctl-cluster.txt" 2>&1 || true
+          doctl compute volume list > "$DIAG/doctl-volumes.txt" 2>&1 || true
+          # Strip any line containing a secret value before uploading.
+          patterns="$(mktemp)"
+          for v in "$S4_ACCESS_KEY" "$S4_SECRET_KEY" "$S4_ENDPOINT_URL" "$S4_MEDIA_BUCKET" \
+                   "$TELEGRAM_APP_ID" "$TELEGRAM_API_HASH" "$TELEDRIVE_API_KEY" \
+                   "$CANDIDATE_DOCTL_API_KEY" "$CANDIDATE_DIGITALOCEAN_ACCESS_TOKEN" \
+                   "$CANDIDATE_DO_API_TOKEN" "$CANDIDATE_DO_TOKEN" "$GHCR_TOKEN"; do
+            if [ -n "$v" ]; then printf '%s\n' "$v" >> "$patterns"; echo "::add-mask::$v"; fi
+          done
+          if [ -s "$patterns" ]; then
+            for f in "$DIAG"/*.txt; do
+              # grep exits 1 when nothing matched: keep the original file.
+              if grep -vFf "$patterns" "$f" > "$f.clean"; then
+                mv "$f.clean" "$f"
+              else
+                rm -f "$f.clean"
+              fi
+            done
+          fi
+          rm -f "$patterns"
+          # No kubeconfigs, rclone configs or secret values in the artifact.
+          printf 'Diagnostics collected (secret-stripped)\tPASS\n' >> "$DIAG/status.tsv"
+
+      - name: Upload diagnostics (failure)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: doks-e2e-diag-${{ github.run_id }}
+          path: diag/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Upload diagnostics (keep_debug)
+        if: always() && github.event.inputs.keep_debug == true && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: doks-e2e-debug-${{ github.run_id }}
+          path: diag/
+          retention-days: 7
+          if-no-files-found: warn
+
+      # Best effort: --dangerous removes associated LBs/volumes/snapshots;
+      # DOCTL_INTERACTIVE=false guarantees no prompt; the cleanup job repeats it.
+      - name: Delete DOKS cluster (always)
+        if: always()
+        env:
+          CANDIDATE_DOCTL_API_KEY: ${{ secrets.DOCTL_API_KEY }}
+          CANDIDATE_DIGITALOCEAN_ACCESS_TOKEN: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+          CANDIDATE_DO_API_TOKEN: ${{ secrets.DO_API_TOKEN }}
+          CANDIDATE_DO_TOKEN: ${{ secrets.DO_TOKEN }}
+        run: |
+          set -uo pipefail
+          # Re-mask every token candidate for this job's doctl CLI calls.
+          for v in "$CANDIDATE_DOCTL_API_KEY" "$CANDIDATE_DIGITALOCEAN_ACCESS_TOKEN" \
+                   "$CANDIDATE_DO_API_TOKEN" "$CANDIDATE_DO_TOKEN"; do
+            if [ -n "$v" ]; then echo "::add-mask::$v"; fi
+          done
+          helm uninstall "$RELEASE" -n "$NS" --wait --timeout 5m || true
+          if doctl kubernetes cluster get "$CLUSTER" >/dev/null 2>&1; then
+            doctl kubernetes cluster delete "$CLUSTER" --dangerous --interactive=false || true
+            for _ in $(seq 1 30); do
+              if ! doctl kubernetes cluster get "$CLUSTER" >/dev/null 2>&1; then break; fi
+              sleep 10
+            done
+          fi
+          if doctl kubernetes cluster get "$CLUSTER" >/dev/null 2>&1; then
+            echo "::error::DOKS cluster still exists; the cleanup job will retry deletion"
+            printf 'DOKS cluster deleted\tFAIL\n' >> "$DIAG/status.tsv"
+          else
+            # Best effort: only volumes whose name carries this run's unique
+            # cluster name are ever candidates. Never touch unrelated volumes.
+            doctl compute volume list --format Name,SizeGigabytes,Region --no-header 2>/dev/null | \
+              while IFS= read -r line; do
+                case "$line" in
+                  *"$CLUSTER"*)
+                    vol_name="$(printf '%s\n' "$line" | awk '{print $1}')"
+                    if [ -n "$vol_name" ]; then doctl compute volume delete "$vol_name" --force || true; fi
+                    ;;
+                esac
+              done
+            printf 'DOKS cluster deleted\tPASS\n' >> "$DIAG/status.tsv"
+          fi
+
+      - name: Finalize step summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          KEEP_DEBUG: ${{ github.event.inputs.keep_debug || 'false' }}
+        run: |
+          set -uo pipefail
+          checks=(
+            'Resolved DigitalOcean token (presence only)'
+            'doctl authenticated'
+            'kubectl + Helm v3.22.2 available'
+            'DOKS cluster provisioned'
+            'DOKS Kubernetes 1'
+            'Published OCI chart artifact exists'
+            'GHCR pull secret + storage Secret created'
+            'Helm install of published OCI chart (--wait --timeout 15m)'
+            'Mounts: ext4 disk, fuse.rclone S4, fuse.mergerfs /mnt/media + /media'
+            'S4 entries visible in /media'
+            'CI movie present on local disk'
+            'CI movie absent from S4 (=NC branch)'
+            'Jellyfin API: wizard, auth, scan, direct stream, HLS'
+            'Teldrive server Ready + /health/ready 200'
+            'Teldrive branch untested (degraded mode verified)'
+            'Teldrive branch mounted and merged'
+            'helm test'
+            'Persistence: movie and virtual folders survive pod restart'
+            'DOKS cluster deleted'
+          )
+          for check in "${checks[@]}"; do
+            # The teldrive branch check is mutually exclusive with the WARN one.
+            case "$check" in
+              'Teldrive branch untested (degraded mode verified)'|'Teldrive branch mounted and merged') continue ;;
+            esac
+            if [ ! -f "$DIAG/status.tsv" ] || ! grep -qF "$check" "$DIAG/status.tsv"; then
+              printf '| %s | FAIL |\n' "$check" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          if [ -f "$DIAG/status.tsv" ]; then
+            while IFS=$'\t' read -r check status; do
+              [ -n "$check" ] || continue
+              printf '| %s | %s |\n' "$check" "$status" >> "$GITHUB_STEP_SUMMARY"
+            done < "$DIAG/status.tsv"
+          fi
+          # Exactly one teldrive-branch outcome must be present.
+          if [ -f "$DIAG/status.tsv" ] && grep -q 'Teldrive branch untested' "$DIAG/status.tsv"; then
+            :
+          elif [ -f "$DIAG/status.tsv" ] && grep -q 'Teldrive branch mounted' "$DIAG/status.tsv"; then
+            :
+          else
+            printf '| Teldrive branch outcome | FAIL |\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$JOB_STATUS" != success ]; then
+            printf '| Overall job | FAIL |\n' >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '| Overall job | PASS |\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          # Cost documentation for the paid, ephemeral DOKS cluster.
+          printf '\nCost: worker nodes billed per second, control plane free, volumes per GB-month. Cluster deleted in always() + cleanup job.\n' >> "$GITHUB_STEP_SUMMARY"
+          if [ "$KEEP_DEBUG" = true ]; then
+            printf '\nkeep_debug=true: diag artifact kept; the paid cluster is still always deleted.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # Safety net: runs even when the e2e job times out or is cancelled, on a
+  # separate runner with its own doctl setup. CLUSTER is a workflow-level env
+  # so the name is identical to the one provisioned by the e2e job.
+  cleanup:
+    name: Cleanup DOKS cluster (safety net)
+    needs: [e2e]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # $GITHUB_ENV is job-scoped, so re-resolve the token here.
+      - name: Resolve and mask DigitalOcean token
+        env:
+          CANDIDATE_DOCTL_API_KEY: ${{ secrets.DOCTL_API_KEY }}
+          CANDIDATE_DIGITALOCEAN_ACCESS_TOKEN: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+          CANDIDATE_DO_API_TOKEN: ${{ secrets.DO_API_TOKEN }}
+          CANDIDATE_DO_TOKEN: ${{ secrets.DO_TOKEN }}
+        run: |
+          set -euo pipefail
+          do_token=""
+          for candidate in "$CANDIDATE_DOCTL_API_KEY" "$CANDIDATE_DIGITALOCEAN_ACCESS_TOKEN" \
+                           "$CANDIDATE_DO_API_TOKEN" "$CANDIDATE_DO_TOKEN"; do
+            if [ -n "$candidate" ]; then do_token=$candidate; break; fi
+          done
+          if [ -z "$do_token" ]; then
+            echo "::error::No DigitalOcean API token found; set one of DOCTL_API_KEY, DIGITALOCEAN_ACCESS_TOKEN, DO_API_TOKEN, DO_TOKEN as an org secret"
+            exit 1
+          fi
+          echo "::add-mask::$do_token"
+          printf 'DIGITALOCEAN_ACCESS_TOKEN=%s\n' "$do_token" >> "$GITHUB_ENV"
+
+      - name: Set up doctl
+        uses: digitalocean/action-doctl@3cb3953159719656269e044e0e24ca16dd2a690f # v2.5.2
+        with:
+          token: ${{ env.DIGITALOCEAN_ACCESS_TOKEN }}
+
+      - name: Delete cluster if it still exists
+        run: |
+          set -euo pipefail
+          if ! doctl kubernetes cluster get "$CLUSTER" >/dev/null 2>&1; then
+            echo "Cluster already absent (deleted by the e2e job's always() step)"
+            exit 0
+          fi
+          echo "Cluster still exists: deleting (safety net)"
+          # --dangerous: also delete associated LBs/volumes/snapshots.
+          doctl kubernetes cluster delete "$CLUSTER" --dangerous --interactive=false
+          for _ in $(seq 1 60); do
+            if ! doctl kubernetes cluster get "$CLUSTER" >/dev/null 2>&1; then
+              echo "Cluster deletion verified"
+              printf '| Cleanup: DOKS cluster deleted | PASS |\n' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::DOKS cluster still exists after bounded wait; check the DigitalOcean control panel to avoid ongoing charges"
+          printf '| Cleanup: DOKS cluster deleted | FAIL |\n' >> "$GITHUB_STEP_SUMMARY"
+          exit 1

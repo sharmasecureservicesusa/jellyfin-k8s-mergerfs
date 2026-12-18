@@ -1,0 +1,87 @@
+{{- if .Values.teldrive.server.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "jellyfin-media.teldriveDbName" . }}
+  labels:
+    {{- include "jellyfin-media.labels" . | nindent 4 }}
+    app.kubernetes.io/component: teldrive-db
+spec:
+  clusterIP: None
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+      protocol: TCP
+  selector:
+    {{- include "jellyfin-media.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: teldrive-db
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "jellyfin-media.teldriveDbName" . }}
+  labels:
+    {{- include "jellyfin-media.labels" . | nindent 4 }}
+    app.kubernetes.io/component: teldrive-db
+spec:
+  serviceName: {{ include "jellyfin-media.teldriveDbName" . }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "jellyfin-media.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: teldrive-db
+  template:
+    metadata:
+      labels:
+        {{- include "jellyfin-media.labels" . | nindent 8 }}
+        app.kubernetes.io/component: teldrive-db
+    spec:
+      containers:
+        - name: postgres
+          image: "{{ .Values.teldrive.postgres.image.repository }}:{{ .Values.teldrive.postgres.image.tag }}"
+          imagePullPolicy: {{ .Values.teldrive.postgres.image.pullPolicy }}
+          ports:
+            - name: postgres
+              containerPort: 5432
+              protocol: TCP
+          env:
+            - name: POSTGRES_DB
+              value: teldrive
+            - name: POSTGRES_USER
+              value: teldrive
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "jellyfin-media.teldriveSecretName" . }}
+                  key: POSTGRES_PASSWORD
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "teldrive", "-d", "teldrive"]
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "teldrive", "-d", "teldrive"]
+            periodSeconds: 30
+          volumeMounts:
+            - name: postgres-data
+              mountPath: /var/lib/postgresql/data
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: postgres-data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- with .Values.teldrive.postgres.storageClassName }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.teldrive.postgres.size }}
+{{- end }}

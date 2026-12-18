@@ -1,0 +1,199 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: ShellCheck
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y shellcheck
+          shopt -s globstar nullglob
+          files=(docker/storage/*.sh scripts/**/*.sh scripts/*.sh tests/*.sh)
+          printf 'shellcheck: %s files\n' "${#files[@]}"
+          shellcheck "${files[@]}"
+
+      - name: Hadolint
+        run: |
+          set -euo pipefail
+          docker run --rm -i hadolint/hadolint:2.12.0 < docker/storage/Dockerfile
+
+      - name: Actionlint
+        run: |
+          set -euo pipefail
+          curl -fsSLO https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz
+          echo '023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757  actionlint_1.7.7_linux_amd64.tar.gz' | sha256sum -c -
+          tar -xzf actionlint_1.7.7_linux_amd64.tar.gz actionlint
+          # ubuntu-24.04-16core is an org-specific larger runner, absent from
+          # actionlint's built-in label list. Ignore that one rule only; all
+          # other checks (including shellcheck on embedded scripts) still run.
+          ./actionlint -color -ignore 'label "ubuntu-24.04-16core" is unknown'
+
+      - name: Yamllint
+        run: |
+          set -euo pipefail
+          pip install yamllint==1.37.1
+          yamllint -d relaxed charts/jellyfin-media/values.yaml charts/jellyfin-media/ci/ci-values.yaml
+
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Entrypoint and disk prep tests
+        run: |
+          set -euo pipefail
+          sh tests/entrypoint_test.sh
+          bash tests/prepare_node_disk_test.sh
+
+  chart:
+    name: Chart tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v3.22.2
+
+      - name: Install helm-unittest and kubeconform
+        run: |
+          set -euo pipefail
+          helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.3.0
+          curl -fsSLO https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
+          echo '9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  kubeconform-linux-amd64.tar.gz' | sha256sum -c -
+          sudo tar -xzf kubeconform-linux-amd64.tar.gz -C /usr/local/bin kubeconform
+          kubeconform -v
+
+      - name: Helm lint
+        run: |
+          set -euo pipefail
+          helm lint charts/jellyfin-media --set localDisk.nodeHostname=ci-node
+          helm lint charts/jellyfin-media -f charts/jellyfin-media/ci/ci-values.yaml --set localDisk.nodeHostname=ci-node
+          helm lint charts/jellyfin-media -f charts/jellyfin-media/ci/ci-values.yaml --set localDisk.nodeHostname=ci-node --set teldrive.server.enabled=false
+
+      - name: Helm unittest
+        run: |
+          set -euo pipefail
+          helm unittest charts/jellyfin-media
+
+      - name: Kubeconform rendered manifests
+        run: |
+          set -euo pipefail
+          helm template jf charts/jellyfin-media \
+            -f charts/jellyfin-media/ci/ci-values.yaml \
+            --set localDisk.nodeHostname=ci-node \
+            --set teldrive.server.telegram.appId=123 \
+            --set teldrive.server.telegram.appHash=abc \
+            | kubeconform -strict -summary -kubernetes-version 1.35.0
+          helm template jf charts/jellyfin-media \
+            -f charts/jellyfin-media/ci/ci-values.yaml \
+            --set localDisk.nodeHostname=ci-node \
+            --set teldrive.server.enabled=false \
+            | kubeconform -strict -summary -kubernetes-version 1.35.0
+
+  image:
+    name: Storage image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: [lint, unit]
+    # packages: write is only exercised on main pushes: the GHCR login and push
+    # steps below are gated on refs/heads/main + push. GITHUB_TOKEN is used
+    # instead of GHCR_PAT (that secret does not exist in this org).
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Compute image tags
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          echo "SHORT_SHA=$short_sha" >> "$GITHUB_ENV"
+          echo "LOCAL_IMAGE=jellyfin-storage:ci-$short_sha" >> "$GITHUB_ENV"
+
+      - name: Build image (load into local Docker)
+        run: |
+          set -euo pipefail
+          docker buildx build --load --tag "$LOCAL_IMAGE" -f docker/storage/Dockerfile .
+
+      - name: Smoke test binaries
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/sh "$LOCAL_IMAGE" -c '
+            set -eu
+            rclone version
+            rclone-teldrive version
+            rclone-teldrive help backend teldrive | grep -q -- api-key
+            echo "rclone-teldrive teldrive backend help contains api-key"
+            out="$(mergerfs --version 2>&1)"
+            printf "%s\n" "$out"
+            printf "%s\n" "$out" | grep -q "2.42.0"
+          '
+
+      - name: Log in to GHCR (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push image (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          repo="ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/storage"
+          docker buildx build --push \
+            --tag "$repo:sha-$SHORT_SHA" \
+            --tag "$repo:latest" \
+            --tag "$repo:12.4-sha" \
+            -f docker/storage/Dockerfile .
+          {
+            echo "## Storage image"
+            echo ""
+            echo "| Tag | Value |"
+            echo "|---|---|"
+            echo "| short sha | \`$SHORT_SHA\` |"
+            echo "| pushed tags | \`$repo:sha-$SHORT_SHA\`, \`$repo:latest\`, \`$repo:12.4-sha\` |"
+            echo "| local smoke-test tag | \`$LOCAL_IMAGE\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

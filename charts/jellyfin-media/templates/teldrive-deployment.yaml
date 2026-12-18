@@ -1,0 +1,78 @@
+{{- if .Values.teldrive.server.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "jellyfin-media.teldriveName" . }}
+  labels:
+    {{- include "jellyfin-media.labels" . | nindent 4 }}
+    app.kubernetes.io/component: teldrive
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "jellyfin-media.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: teldrive
+  template:
+    metadata:
+      labels:
+        {{- include "jellyfin-media.labels" . | nindent 8 }}
+        app.kubernetes.io/component: teldrive
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: teldrive
+          image: "{{ .Values.teldrive.server.image.repository }}:{{ .Values.teldrive.server.image.tag }}"
+          imagePullPolicy: {{ .Values.teldrive.server.image.pullPolicy }}
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: {{ .Values.teldrive.service.port }}
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: {{ include "jellyfin-media.teldriveSecretName" . }}
+          env:
+            - name: TZ
+              value: {{ .Values.timezone | quote }}
+            - name: TELDRIVE_HTTP_ADDRESS
+              value: "0.0.0.0:{{ .Values.teldrive.service.port }}"
+            - name: TELDRIVE_DATABASE_URL
+              value: {{ include "jellyfin-media.teldriveDatabaseUrl" . | quote }}
+            - name: TELDRIVE_TELEGRAM_APP_ID
+              value: {{ .Values.teldrive.server.telegram.appId | quote }}
+            - name: TELDRIVE_TELEGRAM_APP_HASH
+              value: {{ .Values.teldrive.server.telegram.appHash | quote }}
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: cache
+              mountPath: /var/cache/teldrive
+      volumes:
+        - name: cache
+          emptyDir: {}
+{{- end }}

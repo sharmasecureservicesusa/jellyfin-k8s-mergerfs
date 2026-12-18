@@ -1,0 +1,30 @@
+# Helm reads .helmignore from the chart root (the repo-root copy documents the
+# same rules for tooling that looks there).
+.DS_Store
+Thumbs.db
+*.swp
+*.bak
+*.tmp
+*.orig
+*~
+.git/
+.gitignore
+.svn/
+.hg/
+.bzr/
+.idea/
+.vscode/
+.project
+*.tmproj
+*.tgz
+*.log
+*.img
+diag/
+
+# CI values and helm-unittest suites are not part of the package.
+# Anchored patterns avoid excluding templates/tests/ (the helm test hook).
+/ci/
+/tests/
+
+# Not ignored on purpose: Chart.yaml, values.yaml, values.schema.json,
+# templates/ (including templates/tests/test-health.yaml, the helm test hook)

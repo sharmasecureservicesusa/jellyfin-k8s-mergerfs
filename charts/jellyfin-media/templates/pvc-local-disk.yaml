@@ -1,0 +1,17 @@
+{{- if and .Values.localDisk.enabled (not .Values.localDisk.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "jellyfin-media.localClaimName" . }}
+  labels:
+    {{- include "jellyfin-media.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  volumeMode: Filesystem
+  storageClassName: {{ .Values.localDisk.storageClassName }}
+  volumeName: {{ include "jellyfin-media.localPvName" . }}
+  resources:
+    requests:
+      storage: {{ .Values.localDisk.size }}
+{{- end }}

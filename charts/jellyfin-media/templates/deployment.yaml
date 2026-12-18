@@ -1,0 +1,135 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "jellyfin-media.fullname" . }}
+  labels:
+    {{- include "jellyfin-media.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "jellyfin-media.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "jellyfin-media.labels" . | nindent 8 }}
+    spec:
+      terminationGracePeriodSeconds: 60
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        # Native sidecar (Kubernetes >= 1.29). Privileged only here: FUSE
+        # mounts plus Bidirectional propagation for the shared emptyDir.
+        - name: storage
+          image: {{ include "jellyfin-media.storageImage" . }}
+          imagePullPolicy: {{ .Values.storage.image.pullPolicy }}
+          restartPolicy: Always
+          securityContext:
+            privileged: true
+          startupProbe:
+            exec:
+              command:
+                - /usr/local/bin/healthcheck.sh
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 30
+          envFrom:
+            - secretRef:
+                name: {{ include "jellyfin-media.storageSecretName" . }}
+          env:
+            - name: TZ
+              value: {{ .Values.timezone | quote }}
+            - name: TELDRIVE_ENABLED
+              value: {{ .Values.teldrive.enabled | quote }}
+            - name: TELEDRIVE_API_HOST
+              value: {{ include "jellyfin-media.teldriveApiHost" . | quote }}
+            - name: S4_PREFIX
+              value: {{ .Values.storage.s4.prefix | quote }}
+            - name: S4_VFS_CACHE_MAX_SIZE
+              value: {{ .Values.storage.vfs.s4CacheMaxSize | quote }}
+            - name: TELDRIVE_VFS_CACHE_MAX_SIZE
+              value: {{ .Values.storage.vfs.teldriveCacheMaxSize | quote }}
+            - name: MERGERFS_MINFREESPACE
+              value: {{ .Values.storage.mergerfs.minFreeSpace | quote }}
+          {{- with .Values.storage.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: disk
+              mountPath: /mnt/disk
+            - name: media
+              mountPath: /mnt/media
+              mountPropagation: Bidirectional
+      containers:
+        - name: jellyfin
+          image: {{ include "jellyfin-media.jellyfinImage" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8096
+              protocol: TCP
+          env:
+            - name: TZ
+              value: {{ .Values.timezone | quote }}
+            {{- with .Values.jellyfin.publishedServerUrl }}
+            - name: JELLYFIN_PublishedServerUrl
+              value: {{ . | quote }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            - name: cache
+              mountPath: /cache
+            - name: transcode
+              mountPath: /transcode
+            - name: media
+              mountPath: /media
+              mountPropagation: HostToContainer
+            {{- if .Values.jellyfin.hardwareAcceleration.enabled }}
+            - name: dev-dri
+              mountPath: /dev/dri
+            {{- end }}
+      volumes:
+        - name: disk
+          persistentVolumeClaim:
+            claimName: {{ include "jellyfin-media.localClaimName" . }}
+        - name: media
+          emptyDir: {}
+        - name: config
+          persistentVolumeClaim:
+            claimName: {{ include "jellyfin-media.configClaimName" . }}
+        - name: cache
+          emptyDir: {}
+        - name: transcode
+          emptyDir:
+            sizeLimit: {{ .Values.jellyfin.transcode.sizeLimit }}
+        {{- if .Values.jellyfin.hardwareAcceleration.enabled }}
+        - name: dev-dri
+          hostPath:
+            path: {{ .Values.jellyfin.hardwareAcceleration.devicePath | quote }}
+            type: Directory
+        {{- end }}

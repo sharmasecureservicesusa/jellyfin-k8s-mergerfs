@@ -1,0 +1,107 @@
+# Default values for jellyfin-media.
+replicas: 1
+
+nameOverride: ""
+fullnameOverride: ""
+imagePullSecrets: []
+
+image:
+  repository: jellyfin/jellyfin
+  tag: "12.4"
+  pullPolicy: IfNotPresent
+
+storage:
+  image:
+    repository: ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/storage
+    # Empty means the chart default (.Chart.AppVersion-sha, pushed by CI).
+    tag: ""
+    pullPolicy: IfNotPresent
+  # Use a pre-created Secret instead of secret-storage.yaml. Keys:
+  # S4_ACCESS_KEY, S4_SECRET_KEY, S4_ENDPOINT_URL, S4_MEDIA_BUCKET and
+  # optionally TELEDRIVE_API_KEY.
+  existingSecret: ""
+  s4:
+    accessKey: ""
+    secretKey: ""
+    # Host only, WITHOUT the https:// scheme; rclone adds it.
+    endpoint: ""
+    bucket: ""
+    prefix: ""
+  teldriveApiKey: ""
+  vfs:
+    s4CacheMaxSize: 8G
+    teldriveCacheMaxSize: 4G
+  mergerfs:
+    minFreeSpace: 2G
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
+# 30 GB physical drive on the node, prepared by scripts/prepare-node-disk.sh.
+localDisk:
+  enabled: true
+  path: /mnt/jellyfin-disk
+  size: 30Gi
+  # REQUIRED when enabled and no existingClaim is used (schema-enforced).
+  nodeHostname: ""
+  storageClassName: jellyfin-local-disk
+  reclaimPolicy: Retain
+  existingClaim: ""
+
+config:
+  size: 5Gi
+  # Empty uses the cluster's default StorageClass.
+  storageClassName: ""
+
+jellyfin:
+  publishedServerUrl: ""
+  hardwareAcceleration:
+    enabled: false
+    devicePath: /dev/dri
+  transcode:
+    sizeLimit: 10Gi
+
+service:
+  type: ClusterIP
+  port: 8096
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  tls: []
+
+teldrive:
+  # Mount the teldrive branch (degraded until TELEDRIVE_API_KEY exists).
+  enabled: true
+  externalApiHost: ""
+  server:
+    enabled: true
+    image:
+      repository: ghcr.io/tgdrive/teldrive
+      tag: "2.0.19"
+      pullPolicy: IfNotPresent
+    telegram:
+      appId: ""
+      appHash: ""
+    signingKey: ""
+    # Must decode to 32 bytes; randBytes 32 already returns base64.
+    dataKey: ""
+  postgres:
+    image:
+      repository: postgres
+      tag: "16-alpine"
+      pullPolicy: IfNotPresent
+    size: 5Gi
+    storageClassName: ""
+  service:
+    # Exposes the web UI inside the cluster (needed to create an API key).
+    enabled: false
+    port: 8080
+
+timezone: America/Vancouver

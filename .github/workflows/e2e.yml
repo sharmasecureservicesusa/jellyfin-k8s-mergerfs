@@ -1,0 +1,467 @@
+name: E2E
+
+on:
+  workflow_dispatch:
+    inputs:
+      keep_debug:
+        description: Keep diagnostic artifacts and skip teardown
+        type: boolean
+        default: false
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NS: jellyfin
+  RELEASE: jf
+  NODE_NAME: jellyfin-e2e
+  LOOP_FILE: /mnt/jellyfin-disk.img
+  DISK_MOUNT: /mnt/jellyfin-disk
+  LOCAL_IMAGE: jellyfin-storage:e2e-local
+  KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+
+jobs:
+  e2e:
+    name: k3s end-to-end
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-24.04-16core
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Initialize status file and mask secrets
+        env:
+          S4_ACCESS_KEY: ${{ secrets.S4_ACCESS_KEY }}
+          S4_SECRET_KEY: ${{ secrets.S4_SECRET_KEY }}
+          S4_ENDPOINT_URL: ${{ secrets.S4_ENDPOINT_URL }}
+          S4_MEDIA_BUCKET: ${{ secrets.S4_MEDIA_BUCKET }}
+          TELEGRAM_APP_ID: ${{ secrets.TELEGRAM_APP_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEDRIVE_API_KEY: ${{ secrets.TELEDRIVE_API_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p diag
+          : > diag/status.tsv
+          # Mask every secret-derived value before any other step can log it.
+          for v in "$S4_ACCESS_KEY" "$S4_SECRET_KEY" "$S4_ENDPOINT_URL" "$S4_MEDIA_BUCKET" \
+                   "$TELEGRAM_APP_ID" "$TELEGRAM_API_HASH" "$TELEDRIVE_API_KEY"; do
+            if [ -n "$v" ]; then echo "::add-mask::$v"; fi
+          done
+          # Derived URLs are masked defensively; a missing teldrive key is only
+          # ever a warning, never a job failure.
+          echo "::add-mask::http://$RELEASE-teldrive:8080"
+          {
+            echo "## E2E checks"
+            echo ""
+            echo "| Check | Status |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Step 2: the 30 GB "physical" drive (a loop file in CI).
+      - name: Prepare 30 GB drive and verify ext4 / size
+        id: disk
+        run: |
+          set -euo pipefail
+          sudo scripts/prepare-node-disk.sh --loop-file "$LOOP_FILE" --size 30G --format --mount-point "$DISK_MOUNT"
+          fstype="$(findmnt -no FSTYPE -T "$DISK_MOUNT")"
+          size_g="$(df -BG --output=size "$DISK_MOUNT" | awk 'NR==2 {gsub(/G/, "", $1); print $1}')"
+          [ "$fstype" = ext4 ] || { echo "::error::$DISK_MOUNT is $fstype, expected ext4"; exit 1; }
+          [ "$size_g" -ge 29 ] || { echo "::error::disk is ${size_g}G, expected >= 29G"; exit 1; }
+          printf '%s\n' "30 GB ext4 loop disk ($size_g G)" > diag/disk.txt
+          printf '30 GB ext4 loop disk\tPASS\n' >> diag/status.tsv
+
+      # Step 3: k3s + Helm.
+      - name: Install k3s and Helm
+        run: |
+          set -euo pipefail
+          curl -fsSL https://get.k3s.io | INSTALL_K3S_VERSION=v1.35.11+k3s1 sh -s - \
+            --write-kubeconfig-mode 644 --disable traefik --node-name "$NODE_NAME"
+          for _ in $(seq 1 90); do
+            if sudo k3s kubectl get --raw=/readyz >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          sudo k3s kubectl get --raw=/readyz
+          sudo k3s kubectl wait --for=condition=Ready "node/$NODE_NAME" --timeout=5m
+          printf 'k3s v1.35.11+k3s1 ready\tPASS\n' >> diag/status.tsv
+
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v3.22.2
+
+      # Step 4: local image into the k3s containerd store (no GHCR auth needed).
+      - name: Build storage image and import into k3s
+        run: |
+          set -euo pipefail
+          docker build --tag "$LOCAL_IMAGE" -f docker/storage/Dockerfile .
+          docker save "$LOCAL_IMAGE" | sudo k3s ctr images import -
+          sudo k3s ctr images ls -q | grep -F "$LOCAL_IMAGE" >/dev/null
+          printf 'Local storage image imported into k3s\tPASS\n' >> diag/status.tsv
+
+      # Step 5: namespace + Secret from secret env only; never echo values.
+      - name: Create namespace and storage Secret
+        env:
+          S4_ACCESS_KEY: ${{ secrets.S4_ACCESS_KEY }}
+          S4_SECRET_KEY: ${{ secrets.S4_SECRET_KEY }}
+          S4_ENDPOINT_URL: ${{ secrets.S4_ENDPOINT_URL }}
+          S4_MEDIA_BUCKET: ${{ secrets.S4_MEDIA_BUCKET }}
+          TELEDRIVE_API_KEY: ${{ secrets.TELEDRIVE_API_KEY }}
+        run: |
+          set -euo pipefail
+          kubectl create ns "$NS"
+          args=(
+            --from-literal="S4_ACCESS_KEY=$S4_ACCESS_KEY"
+            --from-literal="S4_SECRET_KEY=$S4_SECRET_KEY"
+            --from-literal="S4_ENDPOINT_URL=$S4_ENDPOINT_URL"
+            --from-literal="S4_MEDIA_BUCKET=$S4_MEDIA_BUCKET"
+          )
+          if [ -n "${TELEDRIVE_API_KEY:-}" ]; then
+            args+=(--from-literal="TELEDRIVE_API_KEY=$TELEDRIVE_API_KEY")
+          fi
+          kubectl create secret generic jellyfin-storage -n "$NS" --dry-run=client -o yaml "${args[@]}" | kubectl apply -f -
+          # S4_ENDPOINT_URL is a host only, no https:// scheme; rclone adds it.
+          printf 'Storage Secret created (S4 + optional teldrive key)\tPASS\n' >> diag/status.tsv
+
+      # Step 6: install the chart.
+      - name: Helm upgrade --install
+        env:
+          TELEGRAM_APP_ID: ${{ secrets.TELEGRAM_APP_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          set -euo pipefail
+          helm upgrade --install "$RELEASE" charts/jellyfin-media \
+            -n "$NS" \
+            -f charts/jellyfin-media/ci/ci-values.yaml \
+            --set "localDisk.nodeHostname=$NODE_NAME" \
+            --set storage.existingSecret=jellyfin-storage \
+            --set "teldrive.server.telegram.appId=$TELEGRAM_APP_ID" \
+            --set "teldrive.server.telegram.appHash=$TELEGRAM_API_HASH" \
+            --set storage.image.repository=jellyfin-storage \
+            --set storage.image.tag=e2e-local \
+            --set storage.image.pullPolicy=Never \
+            --wait --timeout 15m
+          printf 'Helm install (--wait --timeout 15m)\tPASS\n' >> diag/status.tsv
+
+      # Step 7: mount verification through kubectl exec.
+      - name: Verify mounts and S4 merge
+        run: |
+          set -euo pipefail
+          jf_pod() {
+            kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
+              jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1
+          }
+          pod="$(jf_pod)"
+          [ -n "$pod" ]
+          # shellcheck disable=SC2016  # $vars belong to the pod's shell, not this one
+          kubectl exec -n "$NS" "$pod" -c storage -- sh -c '
+            set -eu
+            grep -E " /mnt/disk " /proc/mounts | grep -q ext4
+            grep -E " /mnt/s4 " /proc/mounts | grep -q fuse.rclone
+            grep -E " /mnt/media " /proc/mounts | grep -q fuse.mergerfs
+            df -BG /mnt/disk | awk "NR==2 {gsub(/G/, \"\", \$2); if (\$2 < 29) exit 1}"
+          '
+          kubectl exec -n "$NS" "$pod" -c jellyfin -- sh -c 'grep -E " /media " /proc/mounts | grep -q fuse.mergerfs'
+          # Buckets come from the storage container's own Secret-backed env:
+          # no secret is ever interpolated into a shell string here.
+          # Only the count is logged; the bucket listing itself is never printed.
+          # shellcheck disable=SC2016  # ${S4_MEDIA_BUCKET} resolves inside the pod
+          count="$(kubectl exec -n "$NS" "$pod" -c storage -- sh -c 'rclone lsf "s4:${S4_MEDIA_BUCKET}" --max-depth 1 | head -n 100' | wc -l)"
+          printf 'S4 top-level entries visible through rclone: %s\n' "$count"
+          printf 'Mounts: ext4 disk, fuse.rclone S4, fuse.mergerfs /mnt/media + /media\tPASS\n' >> diag/status.tsv
+          # Every S4 entry must also be visible in the merged view.
+          # shellcheck disable=SC2016  # $vars belong to the pod's shell, not this one
+          kubectl exec -n "$NS" "$pod" -c storage -- sh -c '
+            set -eu
+            rclone lsf "s4:${S4_MEDIA_BUCKET}" --max-depth 1 | head -n 100 | while IFS= read -r f; do
+              case "$f" in */) [ -d "/mnt/media/$f" ] || exit 1 ;; *) [ -f "/mnt/media/$f" ] || exit 1 ;; esac
+            done
+          '
+          printf 'S4 entries visible in /media\tPASS\n' >> diag/status.tsv
+
+      # Step 8: write-routing test.
+      - name: Write-routing test (local disk only)
+        run: |
+          set -euo pipefail
+          pod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
+            jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1)"
+          [ -n "$pod" ]
+          kubectl exec -n "$NS" "$pod" -c jellyfin -- /bin/sh -c '
+            set -eu
+            mkdir -p "/media/Movies/CI Sample (2026)"
+            /usr/lib/jellyfin-ffmpeg/ffmpeg -hide_banner -loglevel error -y \
+              -f lavfi -i testsrc2=size=640x360:rate=24 \
+              -f lavfi -i sine=frequency=440 \
+              -t 10 -c:v libx264 -c:a aac \
+              "/media/Movies/CI Sample (2026)/CI Sample (2026).mkv"
+          '
+          # Local branch (physical drive) must contain the new file.
+          sudo test -s "$DISK_MOUNT/media/Movies/CI Sample (2026)/CI Sample (2026).mkv"
+          printf 'CI movie present on local disk\tPASS\n' >> diag/status.tsv
+          # Read-only S4 branch must NOT contain it (no secret interpolation).
+          # shellcheck disable=SC2016  # ${S4_MEDIA_BUCKET} resolves inside the pod
+          out="$(kubectl exec -n "$NS" "$pod" -c storage -- sh -c 'rclone lsf "s4:${S4_MEDIA_BUCKET}/Movies/CI Sample (2026)/" 2>/dev/null || true')"
+          [ -z "$out" ] || { echo "::error::CI movie unexpectedly appeared in S4"; exit 1; }
+          printf 'CI movie absent from S4 (=NC branch)\tPASS\n' >> diag/status.tsv
+
+      # Step 9: Jellyfin API flow (wizard, auth, library, scan, direct stream, HLS).
+      - name: Jellyfin API flow
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # Wizard credentials are generated here (never a repo secret) and
+          # passed to the helper, so the persistence step can re-authenticate
+          # without running the wizard a second time.
+          ci_admin_pw="$(openssl rand -base64 24 | tr -d '/+=')"
+          echo "::add-mask::$ci_admin_pw"
+          echo "CI_ADMIN_PASSWORD=$ci_admin_pw" >> "$GITHUB_ENV"
+          pod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
+            jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1)"
+          [ -n "$pod" ]
+          kubectl port-forward -n "$NS" "pod/$pod" 8096:8096 >/dev/null 2>&1 &
+          pf_pid=$!
+          trap 'kill "$pf_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8096/health >/dev/null 2>&1 && break
+            sleep 1
+          done
+          CI_ADMIN_PASSWORD="$ci_admin_pw" bash scripts/ci/jellyfin-api.sh
+          printf 'Jellyfin API: wizard, auth, scan, direct stream, HLS\tPASS\n' >> diag/status.tsv
+
+      # Step 10: Teldrive server health + branch checks (missing key => WARN only).
+      - name: Teldrive checks
+        env:
+          TELEDRIVE_API_KEY: ${{ secrets.TELEDRIVE_API_KEY }}
+        run: |
+          set -euo pipefail
+          kubectl wait --for=condition=Ready pod \
+            -l "app.kubernetes.io/component=teldrive" -n "$NS" --timeout=5m 2>/dev/null || \
+          kubectl wait --for=condition=Ready pod \
+            -l "app.kubernetes.io/name=teldrive" -n "$NS" --timeout=5m
+          tpod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/component=teldrive" -o jsonpath='{.items[0].metadata.name}')"
+          if [ -z "$tpod" ]; then
+            tpod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/name=teldrive" -o jsonpath='{.items[0].metadata.name}')"
+          fi
+          [ -n "$tpod" ]
+          code="$(kubectl run "teldrive-health-$GITHUB_RUN_ID" --rm -i --restart=Never -n "$NS" \
+            --image=curlimages/curl:8.11.1 --command -- \
+            curl -s -o /dev/null -w '%{http_code}' "http://$RELEASE-teldrive:8080/health/ready")"
+          [ "$code" = 200 ] || { echo "::error::teldrive /health/ready returned $code"; exit 1; }
+          printf 'Teldrive server Ready + /health/ready 200\tPASS\n' >> diag/status.tsv
+          if [ -n "${TELEDRIVE_API_KEY:-}" ]; then
+            pod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
+              jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1)"
+            [ -n "$pod" ]
+            kubectl exec -n "$NS" "$pod" -c storage -- sh -c '
+              set -eu
+              grep -E " /mnt/teldrive " /proc/mounts | grep -q fuse.rclone
+              grep -E " /mnt/media " /proc/mounts | grep -q "/mnt/teldrive"
+              rclone-teldrive lsd teldrive: >/dev/null
+            '
+            printf 'Teldrive branch mounted and merged\tPASS\n' >> diag/status.tsv
+          else
+            echo "::warning::TELEDRIVE_API_KEY not set — teldrive branch untested (degraded mode verified)"
+            kubectl logs -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -c storage --tail=-1 | grep -qi 'degraded'
+            printf 'Teldrive branch untested (degraded mode verified)\tWARN\n' >> diag/status.tsv
+          fi
+
+      # Step 11: helm test.
+      - name: Helm test
+        run: |
+          set -euo pipefail
+          helm test "$RELEASE" -n "$NS"
+          printf 'helm test\tPASS\n' >> diag/status.tsv
+
+      # Step 12: persistence after pod deletion.
+      - name: Persistence test
+        run: |
+          set -euo pipefail
+          jf_pod() {
+            kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
+              jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1
+          }
+          before="$(jf_pod)"
+          [ -n "$before" ]
+          kubectl delete pod -n "$NS" "$before" --wait=true --timeout=5m
+          for _ in $(seq 1 120); do
+            pod="$(jf_pod)"
+            if [ -n "$pod" ] && [ "$pod" != "$before" ] && \
+               kubectl wait --for=condition=Ready "pod/$pod" -n "$NS" --timeout=10m >/dev/null 2>&1; then break; fi
+            sleep 5
+          done
+          [ -n "$pod" ] && [ "$pod" != "$before" ]
+          sudo test -s "$DISK_MOUNT/media/Movies/CI Sample (2026)/CI Sample (2026).mkv"
+          kubectl port-forward -n "$NS" "pod/$pod" 8096:8096 >/dev/null 2>&1 &
+          pf_pid=$!
+          trap 'kill "$pf_pid" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 90); do
+            curl -fsS http://127.0.0.1:8096/health >/dev/null 2>&1 && break
+            sleep 1
+          done
+          # The wizard is NOT run again: the surviving /config PVC still holds
+          # ci-admin, so authenticate with the same credentials from step 9.
+          echo "::add-mask::$CI_ADMIN_PASSWORD"
+          auth="$(curl -fsS -X POST http://127.0.0.1:8096/Users/AuthenticateByName \
+            -H 'Content-Type: application/json' \
+            -H "Authorization: MediaBrowser Client=\"ci\", Device=\"gha\", DeviceId=\"gha-$GITHUB_RUN_ID\", Version=\"1.0\"" \
+            --data "$(jq -nc --arg pw "$CI_ADMIN_PASSWORD" '{Username:"ci-admin", Pw:$pw}')")"
+          api_token="$(printf '%s' "$auth" | jq -r '.AccessToken')"
+          if [ -z "$api_token" ] || [ "$api_token" = null ]; then
+            echo "::error::re-authentication failed after restart"
+            exit 1
+          fi
+          echo "::add-mask::$api_token"
+          folders="$(curl -fsS -H "Authorization: MediaBrowser Token=\"$api_token\"" \
+            http://127.0.0.1:8096/Library/VirtualFolders | jq -r 'length')"
+          [ "$folders" -ge 1 ] || { echo "::error::virtual folders missing after restart"; exit 1; }
+          printf 'Virtual folders after restart (no wizard re-run): %s\n' "$folders"
+          printf 'Persistence: movie and virtual folders survive pod restart\tPASS\n' >> diag/status.tsv
+
+      # Step 13: diagnostics on failure, secret-stripped, 7-day artifact.
+      - name: Collect diagnostics
+        if: failure()
+        env:
+          S4_ACCESS_KEY: ${{ secrets.S4_ACCESS_KEY }}
+          S4_SECRET_KEY: ${{ secrets.S4_SECRET_KEY }}
+          S4_ENDPOINT_URL: ${{ secrets.S4_ENDPOINT_URL }}
+          S4_MEDIA_BUCKET: ${{ secrets.S4_MEDIA_BUCKET }}
+          TELEGRAM_APP_ID: ${{ secrets.TELEGRAM_APP_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEDRIVE_API_KEY: ${{ secrets.TELEDRIVE_API_KEY }}
+        run: |
+          set -uo pipefail
+          mkdir -p diag
+          kubectl get all,pv,pvc -A > diag/kubectl-get-all.txt 2>&1 || true
+          kubectl describe pod -A > diag/describe-pods.txt 2>&1 || true
+          kubectl get pod -n "$NS" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' > diag/pods.txt 2>&1 || true
+          if [ -s diag/pods.txt ]; then
+            while IFS= read -r pod; do
+              for c in $(kubectl get pod -n "$NS" "$pod" -o jsonpath='{range .spec.initContainers[*]}{.name}{" "}{end}{range .spec.containers[*]}{.name}{" "}{end}' 2>/dev/null); do
+                kubectl logs -n "$NS" "$pod" -c "$c" --tail=-1 > "diag/logs-$pod-$c.txt" 2>&1 || true
+                kubectl logs -n "$NS" "$pod" -c "$c" --previous --tail=-1 > "diag/logs-$pod-$c-previous.txt" 2>&1 || true
+              done
+            done < diag/pods.txt
+          fi
+          sudo dmesg | tail -n 200 > diag/dmesg.txt 2>&1 || true
+          # Strip any line containing a secret value before uploading.
+          patterns="$(mktemp)"
+          for v in "$S4_ACCESS_KEY" "$S4_SECRET_KEY" "$S4_ENDPOINT_URL" "$S4_MEDIA_BUCKET" \
+                   "$TELEGRAM_APP_ID" "$TELEGRAM_API_HASH" "$TELEDRIVE_API_KEY"; do
+            if [ -n "$v" ]; then printf '%s\n' "$v" >> "$patterns"; echo "::add-mask::$v"; fi
+          done
+          if [ -s "$patterns" ]; then
+            for f in diag/*.txt; do
+              # grep exits 1 when nothing matched: keep the original file.
+              if grep -vFf "$patterns" "$f" > "$f.clean"; then
+                mv "$f.clean" "$f"
+              else
+                rm -f "$f.clean"
+              fi
+            done
+          fi
+          rm -f "$patterns"
+          # No kubeconfigs, rclone configs or secret values in the artifact.
+          printf 'Diagnostics collected (secret-stripped)\tPASS\n' >> diag/status.tsv
+
+      - name: Upload diagnostics (failure)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-diag-${{ github.run_id }}
+          path: diag/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Upload diagnostics (keep_debug)
+        if: always() && github.event.inputs.keep_debug == true && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-debug-${{ github.run_id }}
+          path: diag/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Finalize step summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          KEEP_DEBUG: ${{ github.event.inputs.keep_debug || 'false' }}
+        run: |
+          set -uo pipefail
+          checks=(
+            '30 GB ext4 loop disk'
+            'k3s v1.35.11+k3s1 ready'
+            'Local storage image imported into k3s'
+            'Storage Secret created (S4 + optional teldrive key)'
+            'Helm install (--wait --timeout 15m)'
+            'Mounts: ext4 disk, fuse.rclone S4, fuse.mergerfs /mnt/media + /media'
+            'S4 entries visible in /media'
+            'CI movie present on local disk'
+            'CI movie absent from S4 (=NC branch)'
+            'Jellyfin API: wizard, auth, scan, direct stream, HLS'
+            'Teldrive server Ready + /health/ready 200'
+            'Teldrive branch untested (degraded mode verified)'
+            'Teldrive branch mounted and merged'
+            'helm test'
+            'Persistence: movie and virtual folders survive pod restart'
+          )
+          for check in "${checks[@]}"; do
+            # The teldrive branch check is mutually exclusive with the WARN one.
+            case "$check" in
+              'Teldrive branch untested (degraded mode verified)'|'Teldrive branch mounted and merged') continue ;;
+            esac
+            if [ ! -f diag/status.tsv ] || ! grep -qF "$check" diag/status.tsv; then
+              printf '| %s | FAIL |\n' "$check" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          if [ -f diag/status.tsv ]; then
+            while IFS=$'\t' read -r check status; do
+              [ -n "$check" ] || continue
+              printf '| %s | %s |\n' "$check" "$status" >> "$GITHUB_STEP_SUMMARY"
+            done < diag/status.tsv
+          fi
+          # Exactly one teldrive-branch outcome must be present.
+          if [ -f diag/status.tsv ] && grep -q 'Teldrive branch untested' diag/status.tsv; then
+            :
+          elif [ -f diag/status.tsv ] && grep -q 'Teldrive branch mounted' diag/status.tsv; then
+            :
+          else
+            printf '| Teldrive branch outcome | FAIL |\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$JOB_STATUS" != success ]; then
+            printf '| Overall job | FAIL |\n' >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '| Overall job | PASS |\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$KEEP_DEBUG" = true ]; then
+            printf '\nkeep_debug=true: diag artifact kept, teardown skipped (best effort).\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Step 14: best-effort cleanup (skipped when keep_debug is requested).
+      - name: Cleanup
+        if: always() && github.event.inputs.keep_debug != true
+        run: |
+          set -uo pipefail
+          helm uninstall "$RELEASE" -n "$NS" --wait --timeout 5m || true
+          kubectl delete ns "$NS" --wait=false || true
+          if [ -x /usr/local/bin/k3s-uninstall.sh ]; then
+            sudo /usr/local/bin/k3s-uninstall.sh || true
+          fi
+          sudo umount "$DISK_MOUNT" || true
+          losetup -j "$LOOP_FILE" | cut -d: -f1 | while IFS= read -r dev; do
+            if [ -n "$dev" ]; then sudo losetup -d "$dev" || true; fi
+          done
+          sudo rm -f "$LOOP_FILE" || true

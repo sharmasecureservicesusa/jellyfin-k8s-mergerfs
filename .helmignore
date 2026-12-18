@@ -1,0 +1,37 @@
+# Patterns ignored when packaging the chart (Helm ignore syntax: one glob per
+# line, relative to the chart root, negation with !).
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.bak
+*.tmp
+*.orig
+*~
+
+# VCS dirs
+.git/
+.gitignore
+.svn/
+.hg/
+.bzr/
+
+# IDEs
+.idea/
+.vscode/
+.project
+*.tmproj
+
+# Packaged charts, logs, disk images and diagnostics
+*.tgz
+*.log
+*.img
+diag/
+
+# CI values and helm-unittest suites are not part of the package.
+# Anchored patterns avoid excluding templates/tests/ (the helm test hook).
+/ci/
+/tests/
+
+# Not ignored on purpose: Chart.yaml, values.yaml, values.schema.json, templates/

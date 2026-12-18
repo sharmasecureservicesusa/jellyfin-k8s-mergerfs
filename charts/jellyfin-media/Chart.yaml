@@ -1,0 +1,10 @@
+apiVersion: v2
+name: jellyfin-media
+description: Jellyfin with a mergerfs media library merging a local disk, MEGA S4 and Teldrive
+type: application
+version: 0.1.0
+appVersion: "12.4"
+kubeVersion: ">=1.29.0-0"
+home: https://github.com/sharmasecureservicesusa/jellyfin-k8s-mergerfs
+sources:
+  - https://github.com/sharmasecureservicesusa/jellyfin-k8s-mergerfs

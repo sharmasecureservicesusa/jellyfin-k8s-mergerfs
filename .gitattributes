@@ -1,0 +1,2 @@
+# CI runs on Linux: shell scripts, YAML and Dockerfiles must stay LF.
+* text=auto eol=lf

@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "jellyfin-media.fullname" . }}-test-health
+  labels:
+    {{- include "jellyfin-media.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  containers:
+    - name: health
+      image: curlimages/curl:8.11.1
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -eu
+          body="$(curl -fsS http://{{ include "jellyfin-media.fullname" . }}:{{ .Values.service.port }}/health)"
+          [ "$body" = "Healthy" ]

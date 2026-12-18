@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "replicas": { "type": "integer", "minimum": 1, "maximum": 1 },
+    "nameOverride": { "type": "string" },
+    "fullnameOverride": { "type": "string" },
+    "imagePullSecrets": { "type": "array" },
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string", "minLength": 1 },
+        "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+      },
+      "required": ["repository", "tag"]
+    },
+    "storage": {
+      "type": "object",
+      "properties": {
+        "image": {
+          "type": "object",
+          "properties": {
+            "repository": { "type": "string", "minLength": 1 },
+            "tag": { "type": "string" },
+            "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+          },
+          "required": ["repository"]
+        },
+        "existingSecret": { "type": "string" },
+        "s4": {
+          "type": "object",
+          "properties": {
+            "accessKey": { "type": "string" },
+            "secretKey": { "type": "string" },
+            "endpoint": { "type": "string" },
+            "bucket": { "type": "string" },
+            "prefix": { "type": "string" }
+          }
+        },
+        "teldriveApiKey": { "type": "string" },
+        "vfs": {
+          "type": "object",
+          "properties": {
+            "s4CacheMaxSize": { "type": "string", "pattern": "^[0-9]+[KMGTP]?$" },
+            "teldriveCacheMaxSize": { "type": "string", "pattern": "^[0-9]+[KMGTP]?$" }
+          }
+        },
+        "mergerfs": {
+          "type": "object",
+          "properties": {
+            "minFreeSpace": { "type": "string", "pattern": "^[0-9]+[KMGTP]?$" }
+          }
+        },
+        "resources": { "type": "object" }
+      }
+    },
+    "localDisk": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "path": { "type": "string", "pattern": "^/" },
+        "size": { "type": "string", "pattern": "^[0-9]+(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|K)?$" },
+        "nodeHostname": { "type": "string" },
+        "storageClassName": { "type": "string" },
+        "reclaimPolicy": { "type": "string", "enum": ["Retain", "Delete", "Recycle"] },
+        "existingClaim": { "type": "string" }
+      }
+    },
+    "config": {
+      "type": "object",
+      "properties": {
+        "size": { "type": "string", "pattern": "^[0-9]+(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|K)?$" },
+        "storageClassName": { "type": "string" }
+      }
+    },
+    "jellyfin": {
+      "type": "object",
+      "properties": {
+        "publishedServerUrl": { "type": "string" },
+        "hardwareAcceleration": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "devicePath": { "type": "string", "pattern": "^/" }
+          }
+        },
+        "transcode": {
+          "type": "object",
+          "properties": {
+            "sizeLimit": { "type": "string", "pattern": "^[0-9]+(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|K)?$" }
+          }
+        }
+      }
+    },
+    "service": {
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer"] },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "annotations": { "type": "object" }
+      }
+    },
+    "ingress": { "type": "object" },
+    "teldrive": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "externalApiHost": { "type": "string" },
+        "server": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "image": { "type": "object" },
+            "telegram": {
+              "type": "object",
+              "properties": {
+                "appId": { "type": ["string", "integer"] },
+                "appHash": { "type": ["string", "integer"] }
+              }
+            },
+            "signingKey": { "type": "string" },
+            "dataKey": { "type": "string" }
+          }
+        },
+        "postgres": {
+          "type": "object",
+          "properties": {
+            "image": { "type": "object" },
+            "size": { "type": "string", "pattern": "^[0-9]+(Ei|Pi|Ti|Gi|Mi|Ki|E|P|T|G|M|K)?$" },
+            "storageClassName": { "type": "string" }
+          }
+        },
+        "service": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 }
+          }
+        }
+      }
+    },
+    "timezone": { "type": "string", "minLength": 1 }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "localDisk": {
+            "properties": {
+              "enabled": { "const": true },
+              "existingClaim": { "const": "" }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "localDisk": {
+            "required": ["nodeHostname"],
+            "properties": { "nodeHostname": { "minLength": 1 } }
+          }
+        }
+      }
+    }
+  ]
+}

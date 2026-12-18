@@ -1,0 +1,184 @@
+suite: deployment
+release:
+  name: jf
+  namespace: jellyfin
+templates:
+  - deployment.yaml
+tests:
+  - it: uses one replica, Recreate strategy and a 60s grace period
+    set:
+      localDisk.nodeHostname: ci-node
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: Deployment
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 60
+      - equal:
+          path: metadata.labels["app.kubernetes.io/instance"]
+          value: jf
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/instance"]
+          value: jf
+
+  - it: runs storage as a privileged native sidecar with a startup probe
+    set:
+      localDisk.nodeHostname: ci-node
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: storage
+      - equal:
+          path: spec.template.spec.initContainers[0].restartPolicy
+          value: Always
+      - equal:
+          path: spec.template.spec.initContainers[0].securityContext.privileged
+          value: true
+      - equal:
+          path: spec.template.spec.initContainers[0].startupProbe.failureThreshold
+          value: 30
+      - equal:
+          path: spec.template.spec.initContainers[0].startupProbe.periodSeconds
+          value: 5
+      - contains:
+          path: spec.template.spec.initContainers[0].startupProbe.exec.command
+          content: /usr/local/bin/healthcheck.sh
+      - equal:
+          path: spec.template.spec.initContainers[0].resources.requests.cpu
+          value: 100m
+      - equal:
+          path: spec.template.spec.initContainers[0].resources.requests.memory
+          value: 256Mi
+      - equal:
+          path: spec.template.spec.initContainers[0].resources.limits.memory
+          value: 1Gi
+      - equal:
+          path: spec.template.spec.initContainers[0].envFrom[0].secretRef.name
+          value: jf-storage
+      - equal:
+          path: spec.template.spec.initContainers[0].volumeMounts[0].mountPath
+          value: /mnt/disk
+      - equal:
+          path: spec.template.spec.initContainers[0].volumeMounts[1].mountPath
+          value: /mnt/media
+      - equal:
+          path: spec.template.spec.initContainers[0].volumeMounts[1].mountPropagation
+          value: Bidirectional
+
+  - it: passes teldrive and mergerfs settings through the environment
+    set:
+      localDisk.nodeHostname: ci-node
+      storage.vfs.s4CacheMaxSize: 6G
+      storage.vfs.teldriveCacheMaxSize: 3G
+      storage.mergerfs.minFreeSpace: 4G
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: TELDRIVE_ENABLED
+            value: "true"
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: TELEDRIVE_API_HOST
+            value: http://jf-teldrive:8080
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: S4_VFS_CACHE_MAX_SIZE
+            value: 6G
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: MERGERFS_MINFREESPACE
+            value: 4G
+      - equal:
+          path: spec.template.spec.initContainers[0].image
+          value: ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/storage:12.4-sha
+
+  - it: keeps jellyfin unprivileged with HostToContainer and /health probes
+    set:
+      localDisk.nodeHostname: ci-node
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: jellyfin
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: jellyfin/jellyfin:12.4
+      - notExists:
+          path: spec.template.spec.containers[0].securityContext.privileged
+      - equal:
+          path: spec.template.spec.containers[0].ports[0].containerPort
+          value: 8096
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe.failureThreshold
+          value: 60
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe.httpGet.path
+          value: /health
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.path
+          value: /health
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
+          value: /health
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[3].mountPath
+          value: /media
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[3].mountPropagation
+          value: HostToContainer
+      - equal:
+          path: spec.template.spec.volumes[0].persistentVolumeClaim.claimName
+          value: jf-local-disk
+      - equal:
+          path: spec.template.spec.volumes[4].emptyDir.sizeLimit
+          value: 10Gi
+
+  - it: mounts /dev/dri only when hardware acceleration is enabled
+    set:
+      localDisk.nodeHostname: ci-node
+      jellyfin.hardwareAcceleration.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: dev-dri
+            mountPath: /dev/dri
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: dev-dri
+            hostPath:
+              path: /dev/dri
+              type: Directory
+
+  - it: disables the teldrive branch and uses an existing secret
+    set:
+      localDisk.nodeHostname: ci-node
+      teldrive.enabled: false
+      teldrive.externalApiHost: teldrive.example.invalid:8080
+      storage.existingSecret: jellyfin-storage
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: TELDRIVE_ENABLED
+            value: "false"
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: TELEDRIVE_API_HOST
+            value: http://teldrive.example.invalid:8080
+      - equal:
+          path: spec.template.spec.initContainers[0].envFrom[0].secretRef.name
+          value: jellyfin-storage

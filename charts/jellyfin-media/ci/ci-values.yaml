@@ -1,0 +1,23 @@
+# Non-secret values used by `helm lint`/`kubeconform` in CI and by E2E.
+# Real S4 credentials come from the jellyfin-storage Secret in E2E.
+localDisk:
+  nodeHostname: ci-node
+
+storage:
+  s4:
+    accessKey: ci-placeholder-access-key
+    secretKey: ci-placeholder-secret-key
+    endpoint: s4.example.invalid
+    bucket: media
+
+jellyfin:
+  hardwareAcceleration:
+    enabled: false
+
+teldrive:
+  server:
+    telegram:
+      appId: "12345678"
+      appHash: "ci-placeholder-hash"
+  service:
+    enabled: true

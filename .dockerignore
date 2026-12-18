@@ -1,0 +1,31 @@
+# Build-context ignore for docker/storage (Dockerfile is intentionally kept).
+
+# VCS and CI metadata
+.git
+.gitignore
+.github/
+
+# Docs and Markdown
+*.md
+GEMINI.md
+
+# 30 GB loop disk, logs and diagnostics
+*.img
+*.log
+diag/
+
+# Local credentials, kubeconfigs and value overrides — never sent to the daemon
+*.env
+.env
+secrets.yaml
+my-values.yaml
+.kube/
+
+# Repo content not needed to build the storage image
+charts/
+scripts/
+tests/
+ci/
+*.tgz
+
+# Keep: Dockerfile, docker/storage/entrypoint.sh, docker/storage/healthcheck.sh

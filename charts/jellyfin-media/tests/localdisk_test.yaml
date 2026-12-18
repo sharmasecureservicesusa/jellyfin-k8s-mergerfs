@@ -1,0 +1,118 @@
+suite: local disk
+release:
+  name: jf
+  namespace: jellyfin
+templates:
+  - pv-local-disk.yaml
+  - pvc-local-disk.yaml
+tests:
+  - it: creates a local PV bound to the configured node
+    template: pv-local-disk.yaml
+    set:
+      localDisk.nodeHostname: jellyfin-e2e
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: PersistentVolume
+      - equal:
+          path: spec.capacity.storage
+          value: 30Gi
+      - equal:
+          path: spec.local.path
+          value: /mnt/jellyfin-disk
+      - equal:
+          path: spec.storageClassName
+          value: jellyfin-local-disk
+      - equal:
+          path: spec.persistentVolumeReclaimPolicy
+          value: Retain
+      - equal:
+          path: spec.accessModes[0]
+          value: ReadWriteOnce
+      - equal:
+          path: spec.volumeMode
+          value: Filesystem
+      - equal:
+          path: spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].key
+          value: kubernetes.io/hostname
+      - equal:
+          path: spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0]
+          value: jellyfin-e2e
+      - equal:
+          path: metadata.name
+          value: jf-local-disk
+
+  - it: binds the PVC to the PV with volumeName
+    template: pvc-local-disk.yaml
+    set:
+      localDisk.nodeHostname: jellyfin-e2e
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: PersistentVolumeClaim
+      - equal:
+          path: spec.volumeName
+          value: jf-local-disk
+      - equal:
+          path: spec.storageClassName
+          value: jellyfin-local-disk
+      - equal:
+          path: spec.resources.requests.storage
+          value: 30Gi
+      - equal:
+          path: spec.accessModes[0]
+          value: ReadWriteOnce
+
+  - it: honors a custom disk size on the PV and PVC
+    template: pv-local-disk.yaml
+    set:
+      localDisk.nodeHostname: jellyfin-e2e
+      localDisk.size: 50Gi
+    asserts:
+      - equal:
+          path: spec.capacity.storage
+          value: 50Gi
+
+  - it: honors a custom disk size on the claim
+    template: pvc-local-disk.yaml
+    set:
+      localDisk.nodeHostname: jellyfin-e2e
+      localDisk.size: 50Gi
+    asserts:
+      - equal:
+          path: spec.resources.requests.storage
+          value: 50Gi
+
+  - it: skips the PV when an existing claim is supplied
+    template: pv-local-disk.yaml
+    set:
+      localDisk.existingClaim: my-local-claim
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: skips the PVC when an existing claim is supplied
+    template: pvc-local-disk.yaml
+    set:
+      localDisk.existingClaim: my-local-claim
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: skips the PV when the local disk is disabled
+    template: pv-local-disk.yaml
+    set:
+      localDisk.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: skips the PVC when the local disk is disabled
+    template: pvc-local-disk.yaml
+    set:
+      localDisk.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

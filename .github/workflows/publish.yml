@@ -1,0 +1,227 @@
+name: Publish
+
+# Build/test -> deploy chain: CI green on main starts this workflow (E2E also
+# starts from CI, independently). workflow_dispatch allows a manual republish.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: publish-${{ github.event.workflow_run.head_sha || github.sha }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CHART_PATH: charts/jellyfin-media
+  PAGES_BASE_URL: https://sharmasecureservicesusa.github.io/jellyfin-k8s-mergerfs
+  GHCR_CHART_REPO: oci://ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/charts
+
+jobs:
+  package:
+    name: Package and test the chart artifact
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      chart_version: ${{ steps.version.outputs.chart_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v3.22.2
+
+      - name: Compute chart version
+        id: version
+        run: |
+          set -euo pipefail
+          # Monotonic patch versions from the run number; no git tags or manual bumping.
+          chart_version="0.1.${GITHUB_RUN_NUMBER}"
+          echo "CHART_VERSION=$chart_version" >> "$GITHUB_ENV"
+          printf 'chart_version=%s\n' "$chart_version" >> "$GITHUB_OUTPUT"
+
+      - name: Lint, package and index the chart
+        run: |
+          set -euo pipefail
+          helm lint "$CHART_PATH" --set localDisk.nodeHostname=ci-node
+          helm package "$CHART_PATH" --version "$CHART_VERSION" --app-version "12.4" --destination dist
+          # The index must point at the Pages site, where the .tgz is served.
+          helm repo index dist --url "$PAGES_BASE_URL"
+          chart_pkg="dist/jellyfin-media-${CHART_VERSION}.tgz"
+          test -s "$chart_pkg"
+          test -s dist/index.yaml
+          grep -qF "$PAGES_BASE_URL" dist/index.yaml
+          printf 'chart=%s  version=%s  commit=%s  ci_run=%s\n' \
+            "$chart_pkg" "$CHART_VERSION" "$GITHUB_SHA" "${{ github.event.workflow_run.id || github.run_id }}" \
+            > dist/VERSION.txt
+          {
+            echo "## Chart artifact"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| chart | \`$chart_pkg\` |"
+            echo "| version | \`$CHART_VERSION\` |"
+            echo "| app-version | \`12.4\` |"
+            echo "| pages repo | $PAGES_BASE_URL |"
+            echo "| OCI repository | $GHCR_CHART_REPO |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the chart repo landing page
+        run: |
+          set -euo pipefail
+          cat > dist/index.html <<'EOF'
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>jellyfin-media Helm chart</title>
+            <style>
+              body { font-family: system-ui, sans-serif; max-width: 48rem; margin: 3rem auto; padding: 0 1rem; line-height: 1.5; }
+              pre { background: #f4f4f5; padding: 0.8rem; overflow-x: auto; border-radius: 6px; }
+              code { font-size: 0.95rem; }
+            </style>
+          </head>
+          <body>
+            <h1>jellyfin-media</h1>
+            <p>Helm chart for Jellyfin with a 30 GB local disk merged with MEGA S4 and
+               Teldrive via rclone + mergerfs. Published by GitHub Actions after CI passes.</p>
+            <h2>Install from this chart repo</h2>
+            <pre><code>helm repo add jellyfin https://sharmasecureservicesusa.github.io/jellyfin-k8s-mergerfs/
+          helm repo update
+          helm install jf jellyfin/jellyfin-media -n jellyfin --create-namespace \
+            --set localDisk.nodeHostname=&lt;node&gt; \
+            --set storage.existingSecret=jellyfin-storage</code></pre>
+            <p>Prepare the node disk and the storage Secret first: see the
+               <a href="https://github.com/sharmasecureservicesusa/jellyfin-k8s-mergerfs#readme">README</a>.</p>
+            <h2>Install from GitHub Packages (OCI)</h2>
+            <pre><code>helm registry login ghcr.io -u &lt;github-user&gt;
+          helm install jf oci://ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/charts/jellyfin-media \
+            --version &lt;version&gt; -n jellyfin --create-namespace</code></pre>
+            <p><a href="index.yaml">index.yaml</a> · <a href="VERSION.txt">VERSION.txt</a> ·
+               <a href="https://github.com/sharmasecureservicesusa/jellyfin-k8s-mergerfs/pkgs/container/jellyfin-k8s-mergerfs%2Fstorage">storage image package</a></p>
+          </body>
+          </html>
+          EOF
+
+      - name: Upload chart artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: helm-chart
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  ghcr:
+    name: Publish OCI chart to GitHub Packages
+    needs: [package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      CHART_VERSION: ${{ needs.package.outputs.chart_version }}
+      GHCR_USER: ${{ github.actor }}
+      GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+        with:
+          version: v3.22.2
+
+      - name: Download chart artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: helm-chart
+          path: dist
+
+      - name: Log in to GHCR
+        run: |
+          set -euo pipefail
+          # GITHUB_TOKEN (auto-masked) is piped to stdin, never printed.
+          printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io -u "$GHCR_USER" --password-stdin
+
+      - name: Push the OCI chart
+        run: |
+          set -euo pipefail
+          helm push "dist/jellyfin-media-${CHART_VERSION}.tgz" "$GHCR_CHART_REPO"
+          echo "Pushed $GHCR_CHART_REPO/jellyfin-media:$CHART_VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+  pages:
+    name: Publish the chart repo to GitHub Pages
+    needs: [package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # Pages can be enabled once with a pages:write token. If repo policy
+      # blocks it, fail loudly with the one-time manual step instead of
+      # silently publishing nothing.
+      - name: Enable Pages with Actions source (idempotent)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/$REPO/pages" >/dev/null 2>&1; then
+            echo "GitHub Pages already enabled"
+          else
+            if ! gh api --method POST "repos/$REPO/pages" -f build_type=workflow >/dev/null; then
+              echo "::error::Could not enable GitHub Pages; enable it once manually under Settings -> Pages -> Source: GitHub Actions"
+              exit 1
+            fi
+            echo "GitHub Pages enabled with GitHub Actions as the source"
+          fi
+
+      - name: Configure Pages
+        id: pages
+        uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5.0.0
+
+      - name: Download chart artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: helm-chart
+          path: _site
+
+      - name: Verify index URLs match the Pages site
+        env:
+          PAGES_SITE_URL: ${{ steps.pages.outputs.base_url }}
+          CHART_VERSION: ${{ needs.package.outputs.chart_version }}
+        run: |
+          set -euo pipefail
+          test -s _site/index.yaml
+          test -s _site/index.html
+          test -s "_site/jellyfin-media-${CHART_VERSION}.tgz"
+          grep -qF "$PAGES_SITE_URL" _site/index.yaml
+          printf 'Chart repo verified against %s\n' "$PAGES_SITE_URL"
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
