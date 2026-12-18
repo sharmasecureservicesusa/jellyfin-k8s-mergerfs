@@ -203,7 +203,7 @@ jobs:
             name: jf-disk-prep
             namespace: $NS
           spec:
-            backoffLimit: 1
+            backoffLimit: 0
             template:
               spec:
                 restartPolicy: Never
@@ -219,7 +219,18 @@ jobs:
                       - |
                         set -eu
                         apk add --no-cache e2fsprogs util-linux bash findmnt coreutils
-                        bash /scripts/prepare-node-disk.sh --loop-file /host/mnt/jellyfin-disk.img --size 30G --format --mount-point /host/mnt/jellyfin-disk
+                        # DOKS managed nodes ship /dev/loop-control but no /dev/loopN
+                        # device nodes; losetup then fails with "device node /dev/loop0
+                        # is lost". A privileged container can create them with mknod.
+                        [ -e /dev/loop-control ] || mknod /dev/loop-control c 10 237
+                        for n in 0 1 2 3 4 5 6 7; do
+                          [ -e "/dev/loop$n" ] || mknod "/dev/loop$n" b 7 "$n"
+                        done
+                        ls -l /dev/loop-control /dev/loop0
+                        findmnt -no PROPAGATION -T /host/mnt
+                        # --force is explicitly allowed: the loop file only exists
+                        # when a previous attempt of this ephemeral cluster retried.
+                        bash /scripts/prepare-node-disk.sh --loop-file /host/mnt/jellyfin-disk.img --size 30G --format --force --mount-point /host/mnt/jellyfin-disk
                         findmnt -no FSTYPE -T /host/mnt/jellyfin-disk
                         df -BG --output=size /host/mnt/jellyfin-disk
                     securityContext:
