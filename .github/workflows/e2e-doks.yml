@@ -165,15 +165,32 @@ jobs:
           DOKS_VERSION: ${{ github.event.inputs.doks_version || '' }}
         run: |
           set -euo pipefail
-          create_args=(
-            --region "${{ github.event.inputs.region || 'sfo3' }}"
-            --size "${{ github.event.inputs.size || 's-4vcpu-8gb' }}"
-            --count 1 --wait --wait-timeout 45m --update-kubeconfig --ha=false
-          )
-          if [ -n "$DOKS_VERSION" ]; then create_args+=(--version "$DOKS_VERSION"); fi
-          doctl kubernetes cluster create "$CLUSTER" "${create_args[@]}"
-          # Never print the kubeconfig; only save it for kubectl/helm.
-          doctl kubernetes cluster kubeconfig save "$CLUSTER"
+          size="${{ github.event.inputs.size || 's-4vcpu-8gb' }}"
+          preferred="${{ github.event.inputs.region || 'sfo3' }}"
+          # DOKS capacity varies per region; a 422 create makes no cluster and
+          # costs nothing, so try the preferred region then the others.
+          mapfile -t available < <(doctl kubernetes options regions -o json 2>/dev/null | \
+            jq -r 'if type == "array" then map(.slug // .name // empty) | .[] else empty end' || true)
+          [ "${#available[@]}" -gt 0 ] || available=(nyc3 sfo3 tor1 ams3 fra1 lon1 sgp1 blr1)
+          regions=("$preferred")
+          for r in "${available[@]}"; do
+            [ "$r" = "$preferred" ] || regions+=("$r")
+          done
+          created=false
+          for r in "${regions[@]}"; do
+            create_args=(--region "$r" --size "$size" --count 1 --wait \
+              --wait-timeout 15m --update-kubeconfig --ha=false)
+            if [ -n "$DOKS_VERSION" ]; then create_args+=(--version "$DOKS_VERSION"); fi
+            if doctl kubernetes cluster create "$CLUSTER" "${create_args[@]}"; then
+              # Never print the kubeconfig; only save it for kubectl/helm.
+              doctl kubernetes cluster kubeconfig save "$CLUSTER"
+              printf 'DOKS cluster created in %s\n' "$r"
+              created=true
+              break
+            fi
+            echo "::warning::DOKS create failed in $r (capacity or provisioning); trying next region"
+          done
+          [ "$created" = true ] || { echo "::error::could not create a DOKS cluster in any region"; exit 1; }
           kubectl get nodes -o wide
           kubectl wait --for=condition=Ready nodes --all --timeout=10m
           node_hostname="$(kubectl get nodes -o jsonpath='{.items[0].metadata.labels.kubernetes\.io/hostname}')"
