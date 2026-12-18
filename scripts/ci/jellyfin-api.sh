@@ -180,8 +180,11 @@ printf 'Virtual folders: %s\n' "$(sanitize "$FOLDERS_TEXT" | cut -c1-800)"
   fail "virtual folder /media/Movies missing"
 pass virtual-folder-path
 
-# refreshLibrary=true already started the scan; do NOT call /Library/Refresh
-# here because Jellyfin cancels the in-progress scan instead of queueing one.
+# refreshLibrary=true starts a scan; calling /Library/Refresh while it runs
+# CANCELS it. Wait for the short initial scan to finish, then refresh again.
+sleep 20
+api POST /Library/Refresh 200,204 -
+pass library-refresh
 
 # 7. Bounded poll until the CI movie is indexed.
 items_path='/Items?Recursive=true&IncludeItemTypes=Movie'
