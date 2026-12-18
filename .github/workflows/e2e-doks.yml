@@ -254,7 +254,7 @@ jobs:
           kubectl wait --for=condition=Complete job/jf-disk-prep -n "$NS" --timeout=10m
           kubectl logs -n "$NS" job/jf-disk-prep > "$DIAG/disk-prep.txt" 2>&1
           grep -q ext4 "$DIAG/disk-prep.txt"
-          size_g="$(awk '/^[0-9]+G$/ {gsub(/G/, "", $1); print $1; exit}' "$DIAG/disk-prep.txt")"
+          size_g="$(awk '$1 ~ /^[0-9]+G$/ {gsub(/G/, "", $1); print $1; exit}' "$DIAG/disk-prep.txt")"
           if [ -z "$size_g" ] || [ "$size_g" -lt 29 ]; then
             echo "::error::disk is ${size_g}G, expected >= 29G"
             exit 1
