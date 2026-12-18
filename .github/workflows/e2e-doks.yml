@@ -417,6 +417,21 @@ jobs:
           [ -z "$out" ] || { echo "::error::CI movie unexpectedly appeared in S4"; exit 1; }
           printf 'CI movie absent from S4 (=NC branch)\tPASS\n' >> "$DIAG/status.tsv"
 
+      - name: Verify Jellyfin sees the CI movie in its merged view
+        run: |
+          set -euo pipefail
+          pod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
+            jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1)"
+          [ -n "$pod" ]
+          kubectl exec -n "$NS" "$pod" -c jellyfin -- /bin/sh -c '
+            set -eu
+            ls -ld /media/Movies "/media/Movies/CI Sample (2026)"
+            ls -l "/media/Movies/CI Sample (2026)"
+            ls /media/Movies | head -n 30
+          ' | tee "$DIAG/jellyfin-media-view.txt"
+          grep -q 'CI Sample (2026).mkv' "$DIAG/jellyfin-media-view.txt"
+          printf 'CI movie visible in Jellyfin /media view\tPASS\n' >> "$DIAG/status.tsv"
+
       - name: Jellyfin API flow
         env:
           RUN_ID: ${{ github.run_id }}
@@ -681,6 +696,7 @@ jobs:
             'S4 entries visible in /media'
             'CI movie present on local disk'
             'CI movie absent from S4 (=NC branch)'
+            'CI movie visible in Jellyfin /media view'
             'Jellyfin API: wizard, auth, scan, direct stream, HLS'
             'Teldrive server Ready + /health/ready 200'
             'Teldrive branch untested (degraded mode verified)'
