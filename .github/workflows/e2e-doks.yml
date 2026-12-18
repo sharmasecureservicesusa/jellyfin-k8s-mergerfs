@@ -224,7 +224,7 @@ jobs:
                         # is lost". A privileged container can create them with mknod.
                         [ -e /dev/loop-control ] || mknod /dev/loop-control c 10 237
                         for n in 0 1 2 3 4 5 6 7; do
-                          [ -e "/dev/loop$n" ] || mknod "/dev/loop$n" b 7 "$n"
+                          [ -e "/dev/loop\$n" ] || mknod "/dev/loop\$n" b 7 "\$n"
                         done
                         ls -l /dev/loop-control /dev/loop0
                         findmnt -no PROPAGATION -T /host/mnt
