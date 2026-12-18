@@ -148,7 +148,8 @@ api GET /Startup/User 200 -
 pass startup-user
 ADMIN_PASSWORD=${CI_ADMIN_PASSWORD:-$(generate_password)}
 mask_secret "$ADMIN_PASSWORD"
-api POST /Startup/User 200,204 "{\"Name\":\"ci-admin\",\"Pw\":\"$ADMIN_PASSWORD\"}"
+# StartupController.User expects "Password" (AuthenticateByName uses "Pw").
+api POST /Startup/User 200,204 "{\"Name\":\"ci-admin\",\"Password\":\"$ADMIN_PASSWORD\"}"
 pass startup-user-create
 
 api POST /Startup/RemoteAccess 200,204 \
