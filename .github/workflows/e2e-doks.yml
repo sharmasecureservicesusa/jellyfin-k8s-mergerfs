@@ -63,7 +63,7 @@ env:
   # Deterministic across the e2e and cleanup jobs.
   CLUSTER: jf-doks-e2e-${{ github.run_id }}-${{ github.run_attempt }}
   GHCR_CHART: oci://ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/charts/jellyfin-media
-  PAGES_BASE_URL: https://sharmasecureservicesusa.github.io/jellyfin-k8s-mergerfs
+
   DIAG: diag
   DOCTL_INTERACTIVE: false
 

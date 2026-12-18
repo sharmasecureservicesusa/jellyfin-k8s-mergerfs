@@ -22,7 +22,6 @@ defaults:
 
 env:
   CHART_PATH: charts/jellyfin-media
-  PAGES_BASE_URL: https://sharmasecureservicesusa.github.io/jellyfin-k8s-mergerfs
   GHCR_CHART_REPO: oci://ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/charts
 
 jobs:
@@ -33,8 +32,10 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      pages: read
     outputs:
       chart_version: ${{ steps.version.outputs.chart_version }}
+      pages_base_url: ${{ steps.pages_url.outputs.pages_base_url }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -45,6 +46,22 @@ jobs:
         uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
         with:
           version: v3.22.2
+
+      # A private repo's Pages site uses an opaque *.pages.github.io host, not
+      # <owner>.github.io/<repo>. Resolve the real site so index.yaml URLs,
+      # the landing page and the verification step all use the same base URL.
+      - name: Resolve Pages site URL
+        id: pages_url
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          pages_base_url="$(gh api "repos/$REPO/pages" --jq '.html_url' | sed 's:/*$::')"
+          [ -n "$pages_base_url" ] || { echo "::error::GitHub Pages is not enabled for $REPO"; exit 1; }
+          echo "PAGES_BASE_URL=$pages_base_url" >> "$GITHUB_ENV"
+          printf 'pages_base_url=%s\n' "$pages_base_url" >> "$GITHUB_OUTPUT"
+          printf 'Pages site: %s\n' "$pages_base_url"
 
       - name: Compute chart version
         id: version
@@ -102,7 +119,7 @@ jobs:
             <p>Helm chart for Jellyfin with a 30 GB local disk merged with MEGA S4 and
                Teldrive via rclone + mergerfs. Published by GitHub Actions after CI passes.</p>
             <h2>Install from this chart repo</h2>
-            <pre><code>helm repo add jellyfin https://sharmasecureservicesusa.github.io/jellyfin-k8s-mergerfs/
+            <pre><code>helm repo add jellyfin @PAGES_URL@
           helm repo update
           helm install jf jellyfin/jellyfin-media -n jellyfin --create-namespace \
             --set localDisk.nodeHostname=&lt;node&gt; \
@@ -118,6 +135,8 @@ jobs:
           </body>
           </html>
           EOF
+          sed -i "s|@PAGES_URL@|${PAGES_BASE_URL}|g" dist/index.html
+          grep -qF "$PAGES_BASE_URL" dist/index.html
 
       - name: Upload chart artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -208,14 +227,22 @@ jobs:
       - name: Verify index URLs match the Pages site
         env:
           PAGES_SITE_URL: ${{ steps.pages.outputs.base_url }}
+          PAGES_EXPECTED_URL: ${{ needs.package.outputs.pages_base_url }}
           CHART_VERSION: ${{ needs.package.outputs.chart_version }}
         run: |
           set -euo pipefail
           test -s _site/index.yaml
           test -s _site/index.html
           test -s "_site/jellyfin-media-${CHART_VERSION}.tgz"
-          grep -qF "$PAGES_SITE_URL" _site/index.yaml
-          printf 'Chart repo verified against %s\n' "$PAGES_SITE_URL"
+          grep -qF "$PAGES_EXPECTED_URL" _site/index.yaml
+          grep -qF "$PAGES_EXPECTED_URL" _site/index.html
+          # configure-pages must agree with the Pages REST API URL used to index.
+          configured_url="$(printf '%s' "$PAGES_SITE_URL" | sed 's:/*$::')"
+          [ "$configured_url" = "$PAGES_EXPECTED_URL" ] || {
+            echo "::error::Pages URL mismatch: configure-pages=$configured_url, API=$PAGES_EXPECTED_URL"
+            exit 1
+          }
+          printf 'Chart repo verified against %s\n' "$PAGES_EXPECTED_URL"
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
