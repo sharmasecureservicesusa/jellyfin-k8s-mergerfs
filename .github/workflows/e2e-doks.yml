@@ -626,7 +626,7 @@ jobs:
           done
           helm uninstall "$RELEASE" -n "$NS" --wait --timeout 5m || true
           if doctl kubernetes cluster get "$CLUSTER" >/dev/null 2>&1; then
-            doctl kubernetes cluster delete "$CLUSTER" --dangerous --interactive=false || true
+            doctl kubernetes cluster delete "$CLUSTER" --dangerous --force --interactive=false || true
             for _ in $(seq 1 30); do
               if ! doctl kubernetes cluster get "$CLUSTER" >/dev/null 2>&1; then break; fi
               sleep 10
@@ -759,7 +759,7 @@ jobs:
           fi
           echo "Cluster still exists: deleting (safety net)"
           # --dangerous: also delete associated LBs/volumes/snapshots.
-          doctl kubernetes cluster delete "$CLUSTER" --dangerous --interactive=false
+          doctl kubernetes cluster delete "$CLUSTER" --dangerous --force --interactive=false
           for _ in $(seq 1 60); do
             if ! doctl kubernetes cluster get "$CLUSTER" >/dev/null 2>&1; then
               echo "Cluster deletion verified"

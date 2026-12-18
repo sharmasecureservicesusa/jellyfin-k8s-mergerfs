@@ -376,7 +376,7 @@ wizard). On failure, a secret-stripped `diag/` artifact is uploaded with 7-day r
 tokens and secret values are never printed.
 
 **Deletion is near-mandatory cost control.** The `e2e` job's `if: always()` step runs `helm
-uninstall` and `doctl kubernetes cluster delete --dangerous --interactive=false` (also removes
+uninstall` and `doctl kubernetes cluster delete --dangerous --force --interactive=false` (also removes
 associated load balancers/volumes/snapshots), verifies deletion, and cleans up only volumes tagged
 with this run's unique cluster name. A separate `cleanup` job (`needs: [e2e]`, `if: always()`,
 `ubuntu-24.04`, 15 min) re-resolves the token and deletes the cluster if it still exists — the safety
@@ -414,14 +414,14 @@ gh workflow run cleanup-doks.yml -f purge_all_billable=true -f cluster=jf-doks-e
 ```
 
 It inventories clusters, volumes, droplets, load balancers, snapshots and reserved IPs into `diag/`,
-deletes with `doctl ... delete --force` / `doctl kubernetes cluster delete --dangerous`, verifies no
+deletes with `doctl ... delete --force` / `doctl kubernetes cluster delete --dangerous --force`, verifies no
 E2E clusters or unattached volumes remain, and writes a `$GITHUB_STEP_SUMMARY` table. `workflow_run`
 is deliberately not used: `CI` → `Publish` → `E2E DOKS` already reaches GitHub's three-level chain
 limit, so automatic cleanup lives inside the DOKS workflow and this standalone one is the manual
 sweep. Manual panic cleanup for a single cluster:
 
 ```sh
-doctl kubernetes cluster delete jf-doks-e2e-<run_id>-<attempt> --dangerous
+doctl kubernetes cluster delete jf-doks-e2e-<run_id>-<attempt> --dangerous --force
 doctl compute volume list -o json | jq -r '.[] | select((.droplet_ids // []) | length == 0) | .id' \
   | while IFS= read -r id; do doctl compute volume delete "$id" --force; done
 ```

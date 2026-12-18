@@ -129,7 +129,7 @@ jobs:
               printf '| cluster %s | dry-run delete | SKIPPED |\n' "$name" >> "$GITHUB_STEP_SUMMARY"
               continue
             fi
-            doctl kubernetes cluster delete "$name" --dangerous --interactive=false
+            doctl kubernetes cluster delete "$name" --dangerous --force --interactive=false
             gone=false
             for _ in $(seq 1 60); do
               if ! doctl kubernetes cluster get "$name" >/dev/null 2>&1; then gone=true; break; fi
