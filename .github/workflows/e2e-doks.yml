@@ -168,7 +168,7 @@ jobs:
           create_args=(
             --region "${{ github.event.inputs.region || 'sfo3' }}"
             --size "${{ github.event.inputs.size || 's-4vcpu-8gb' }}"
-            --count 1 --wait --update-kubeconfig --ha=false
+            --count 1 --wait --wait-timeout 45m --update-kubeconfig --ha=false
           )
           if [ -n "$DOKS_VERSION" ]; then create_args+=(--version "$DOKS_VERSION"); fi
           doctl kubernetes cluster create "$CLUSTER" "${create_args[@]}"
