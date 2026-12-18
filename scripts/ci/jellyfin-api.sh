@@ -163,6 +163,7 @@ api POST /Users/AuthenticateByName 200 \
   "{\"Username\":\"ci-admin\",\"Pw\":\"$ADMIN_PASSWORD\"}" \
   -H "Authorization: MediaBrowser Client=\"ci\", Device=\"gha\", DeviceId=\"gha-$RUN_ID\", Version=\"1.0\""
 AUTH_TOKEN=$(jq -r '.AccessToken // empty' "$API_BODY_FILE")
+USER_ID=$(jq -r '.User.Id // empty' "$API_BODY_FILE")
 [ -n "$AUTH_TOKEN" ] || fail "authentication returned no AccessToken"
 mask_secret "$AUTH_TOKEN"
 pass authenticate
@@ -172,11 +173,24 @@ api POST '/Library/VirtualFolders?name=Movies&collectionType=movies&paths=/media
   204 '{"LibraryOptions":{}}'
 pass library-movies
 
+api GET /Library/VirtualFolders 200 -
+FOLDERS_TEXT=$(jq -c '.' "$API_BODY_FILE")
+printf 'Virtual folders: %s\n' "$(sanitize "$FOLDERS_TEXT" | cut -c1-800)"
+[ -n "$(jq -r '[.. | strings | select(contains("/media/Movies"))] | first // empty' "$API_BODY_FILE")" ] || \
+  fail "virtual folder /media/Movies missing"
+pass virtual-folder-path
+
+# Explicit refresh in addition to refreshLibrary=true; then poll for the movie.
+api POST /Library/Refresh 200,204 -
+pass library-refresh
+
 # 7. Bounded poll until the CI movie is indexed.
+items_path='/Items?Recursive=true&IncludeItemTypes=Movie'
+if [ -n "$USER_ID" ]; then items_path="${items_path}&userId=${USER_ID}"; fi
 deadline=$(( $(date +%s) + SCAN_TIMEOUT ))
 MOVIE_ID=""
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  api GET '/Items?Recursive=true&IncludeItemTypes=Movie' 200 -
+  api GET "$items_path" 200 -
   MOVIE_ID=$(jq -r --arg n "$CI_MOVIE_NAME" \
     '[.Items[]? | select(.Name == $n) | .Id] | first // empty' "$API_BODY_FILE")
   [ -z "$MOVIE_ID" ] || break
