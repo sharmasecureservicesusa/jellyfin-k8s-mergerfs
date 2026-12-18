@@ -84,12 +84,17 @@ api() {
   if [ "$body" != "-" ]; then args+=(--data "$body"); fi
   if [ $# -gt 0 ]; then args+=("$@"); fi
   API_BODY_FILE=$(mktemp "$TMP_DIR/api.XXXXXX")
-  if ! out=$(curl "${args[@]}" -o "$API_BODY_FILE" -w '\n%{http_code}' \
-             "$url" 2>"$TMP_DIR/curl.err"); then
-    errtext=$(sanitize "$(cat "$TMP_DIR/curl.err")")
-    printf 'ERROR: %s %s failed: %s\n' "$method" "$path" "$errtext" >&2
-    fail "api request $method $path"
-  fi
+  # A kubectl port-forward can briefly drop; retry transport errors only.
+  for attempt in 1 2 3; do
+    if out=$(curl "${args[@]}" -o "$API_BODY_FILE" -w '\n%{http_code}' \
+               "$url" 2>"$TMP_DIR/curl.err"); then break; fi
+    if [ "$attempt" -eq 3 ]; then
+      errtext=$(sanitize "$(cat "$TMP_DIR/curl.err")")
+      printf 'ERROR: %s %s failed: %s\n' "$method" "$path" "$errtext" >&2
+      fail "api request $method $path"
+    fi
+    sleep 2
+  done
   code=$(http_code "$out")
   API_TEXT=$(cat "$API_BODY_FILE")
   case ",$expected," in
@@ -113,12 +118,16 @@ download() {
   fi
   if [ $# -gt 0 ]; then args+=("$@"); fi
   DL_FILE=$(mktemp "$TMP_DIR/dl.XXXXXX")
-  if ! out=$(curl "${args[@]}" -o "$DL_FILE" -w '\n%{http_code}' \
-             "$url" 2>"$TMP_DIR/curl.err"); then
-    errtext=$(sanitize "$(cat "$TMP_DIR/curl.err")")
-    printf 'ERROR: download %s failed: %s\n' "$url" "$errtext" >&2
-    fail "download $url"
-  fi
+  for attempt in 1 2 3; do
+    if out=$(curl "${args[@]}" -o "$DL_FILE" -w '\n%{http_code}' \
+               "$url" 2>"$TMP_DIR/curl.err"); then break; fi
+    if [ "$attempt" -eq 3 ]; then
+      errtext=$(sanitize "$(cat "$TMP_DIR/curl.err")")
+      printf 'ERROR: %s failed: %s\n' "$url" "$errtext" >&2
+      fail "download $url"
+    fi
+    sleep 2
+  done
   code=$(http_code "$out")
   DL_STATUS=$code
   case ",$expected," in

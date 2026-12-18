@@ -232,7 +232,13 @@ jobs:
           pod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
             jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1)"
           [ -n "$pod" ]
-          kubectl port-forward -n "$NS" "pod/$pod" 8096:8096 >/dev/null 2>&1 &
+          # Restart port-forward if a kubectl connection drops mid-flow.
+          (
+            while :; do
+              kubectl port-forward -n "$NS" "pod/$pod" 8096:8096 >/dev/null 2>&1 || true
+              sleep 1
+            done
+          ) &
           pf_pid=$!
           trap 'kill "$pf_pid" 2>/dev/null || true' EXIT
           for _ in $(seq 1 60); do
@@ -311,7 +317,13 @@ jobs:
           done
           [ -n "$pod" ] && [ "$pod" != "$before" ]
           sudo test -s "$DISK_MOUNT/media/Movies/CI Sample (2026)/CI Movie (2026).mkv"
-          kubectl port-forward -n "$NS" "pod/$pod" 8096:8096 >/dev/null 2>&1 &
+          # Restart port-forward if a kubectl connection drops mid-flow.
+          (
+            while :; do
+              kubectl port-forward -n "$NS" "pod/$pod" 8096:8096 >/dev/null 2>&1 || true
+              sleep 1
+            done
+          ) &
           pf_pid=$!
           trap 'kill "$pf_pid" 2>/dev/null || true' EXIT
           for _ in $(seq 1 90); do
