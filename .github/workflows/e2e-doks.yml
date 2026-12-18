@@ -531,7 +531,10 @@ jobs:
             printf 'Teldrive branch mounted and merged\tPASS\n' >> "$DIAG/status.tsv"
           else
             echo "::warning::TELEDRIVE_API_KEY not set — teldrive branch untested (degraded mode verified)"
-            kubectl logs -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -c storage --tail=-1 | grep -qi 'degraded'
+            pod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
+              jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1)"
+            [ -n "$pod" ]
+            kubectl logs -n "$NS" "$pod" -c storage --tail=-1 | grep -qi 'degraded'
             printf 'Teldrive branch untested (degraded mode verified)\tWARN\n' >> "$DIAG/status.tsv"
           fi
 
