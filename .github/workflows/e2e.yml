@@ -257,9 +257,12 @@ jobs:
             tpod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/name=teldrive" -o jsonpath='{.items[0].metadata.name}')"
           fi
           [ -n "$tpod" ]
+          # kubectl run --rm prints attach/deletion messages to stdout; only the
+          # unique marker from curl -w is the HTTP status.
           code="$(kubectl run "teldrive-health-$GITHUB_RUN_ID" --rm -i --restart=Never -n "$NS" \
             --image=curlimages/curl:8.11.1 --command -- \
-            curl -s -o /dev/null -w '%{http_code}' "http://$RELEASE-teldrive:8080/health/ready")"
+            curl -s -o /dev/null -w 'HTTPSTATUS=%{http_code}\n' "http://$RELEASE-teldrive:8080/health/ready" \
+            | grep -oE 'HTTPSTATUS=[0-9]{3}' | head -n 1 | cut -d= -f2)"
           [ "$code" = 200 ] || { echo "::error::teldrive /health/ready returned $code"; exit 1; }
           printf 'Teldrive server Ready + /health/ready 200\tPASS\n' >> diag/status.tsv
           if [ -n "${TELEDRIVE_API_KEY:-}" ]; then
