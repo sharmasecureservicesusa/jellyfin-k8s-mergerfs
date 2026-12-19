@@ -133,15 +133,16 @@ helm upgrade --install jf charts/jellyfin-media -n jellyfin --create-namespace \
 ```
 
 The storage image repository is `ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/storage` with
-`storage.image.pullPolicy: IfNotPresent`. An empty `storage.image.tag` resolves to the chart default
-`12.4-sha` (`.Chart.AppVersion-sha`); the `image` CI job publishes that plus `sha-<short>` and `latest`
-with `GITHUB_TOKEN`. Pin an explicit immutable tag with:
+`storage.image.pullPolicy: IfNotPresent`. `storage.image.tag` is pinned to the **verified** immutable
+tag `sha-6e74940` (CI run [50461284424](https://github.com/sharmasecureservicesusa/jellyfin-k8s-mergerfs/actions/runs/50461284424)); the `image` CI job also publishes `sha-<short>`, `latest` and
+`12.4-sha` with `GITHUB_TOKEN` for every main push. An empty `storage.image.tag` falls back to
+`12.4-sha` (`.Chart.AppVersion-sha`). Override the pin with:
 
 ```sh
---set storage.image.tag=sha-xxxxxxx
+--set storage.image.tag=sha-<short>
 ```
 
-(replace `sha-xxxxxxx` with the tag from the `image` job). Add `imagePullSecrets: []` entries if the
+Add `imagePullSecrets: []` entries if the
 registry needs credentials. `helm status jf -n jellyfin` shows `templates/NOTES.txt`, including the
 Teldrive API-key instructions. Useful local checks before installing: `helm lint`,
 `helm unittest charts/jellyfin-media`, and `helm template ... | kubeconform -strict -summary
@@ -156,15 +157,18 @@ the primary distribution path:
 ```sh
 helm registry login ghcr.io -u <github-user>
 helm install jf oci://ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/charts/jellyfin-media \
-  --version <version> -n jellyfin --create-namespace \
+  --version 0.1.7 -n jellyfin --create-namespace \
   --set localDisk.nodeHostname=<node> \
   --set storage.existingSecret=jellyfin-storage \
   --set imagePullSecrets[0].name=<ghcr-pull-secret> \
   --wait
 ```
 
-`<version>` is `0.1.<publish run number>` (see `VERSION.txt` / `index.yaml`). The published chart's
-storage image defaults to `:12.4-sha` (`.Chart.AppVersion-sha` with an empty `storage.image.tag`).
+`0.1.7` is the verified chart version (Publish run
+[50461361743](https://github.com/sharmasecureservicesusa/jellyfin-k8s-mergerfs/actions/runs/50461361743),
+`0.1.<publish run number>`; see `VERSION.txt` / `index.yaml` for newer ones). The published `0.1.7`
+storage image defaults to `:12.4-sha` (`.Chart.AppVersion-sha` with an empty `storage.image.tag`),
+while the in-repo chart pins `:sha-6e74940`.
 Because this GitHub repo is PRIVATE, pulling
 `ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/storage` in the cluster needs an
 imagePullSecret — pass its name with `--set imagePullSecrets[0].name=<ghcr-pull-secret>`.
@@ -179,7 +183,7 @@ call (or `actions/configure-pages`'s `base_url` output):
 ```sh
 helm repo add jellyfin https://automatic-adventure-kk79ep1.pages.github.io/
 helm repo update
-helm install jf jellyfin/jellyfin-media --version <version> -n jellyfin --create-namespace \
+helm install jf jellyfin/jellyfin-media --version 0.1.7 -n jellyfin --create-namespace \
   --set localDisk.nodeHostname=<node> \
   --set storage.existingSecret=jellyfin-storage \
   --set imagePullSecrets[0].name=<ghcr-pull-secret> \
@@ -198,6 +202,18 @@ use the GHCR OCI path above as the primary distribution method. Pages must also 
 using a `pages: write` token, which needs repo admin/maintainer rights and fails with
 `Resource not accessible by integration` for a `GITHUB_TOKEN`. Enable it manually once
 (Settings → Pages → Source: GitHub Actions), or with an admin `gh api` call.
+
+### Verified deployment
+
+| Component | Working version | Verified by |
+|---|---|---|
+| Helm chart | `0.1.7` (`Chart.yaml`/`publish.yml` uses `0.1.<publish run number>`) | k3s E2E [50462429577](https://github.com/sharmasecureservicesusa/jellyfin-k8s-mergerfs/actions/runs/50462429577) and DOKS E2E [50464779608](https://github.com/sharmasecureservicesusa/jellyfin-k8s-mergerfs/actions/runs/50464779608) |
+| Storage image | `ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/storage:sha-6e74940` (pinned in `values.yaml`; `12.4-sha` / `latest` are rolling equivalents) | CI [50461284424](https://github.com/sharmasecureservicesusa/jellyfin-k8s-mergerfs/actions/runs/50461284424) + both E2Es |
+| Jellyfin / rclone / mergerfs / Teldrive | `12.4` / `1.76.1` / `2.42.0` / `2.0.19` | pinned in `Chart.yaml`, Dockerfile and chart values |
+
+Both E2Es ran the full flow: 30 GB ext4 loop disk, S4 merged read-only, local-only writes, Jellyfin
+startup wizard, library scan, direct stream and HLS transcode, degraded Teldrive WARN (only allowed
+warning), `helm test`, persistence after pod deletion, and cluster/resource teardown.
 
 ## 4. The 30 GB space budget
 

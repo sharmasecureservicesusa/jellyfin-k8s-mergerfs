@@ -13,8 +13,8 @@ image:
 storage:
   image:
     repository: ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/storage
-    # Empty means the chart default (.Chart.AppVersion-sha, pushed by CI).
-    tag: ""
+    # Verified by k3s + DOKS E2E (CI run 50461284424, commit 6e74940).
+    tag: "sha-6e74940"
     pullPolicy: IfNotPresent
   # Use a pre-created Secret instead of secret-storage.yaml. Keys:
   # S4_ACCESS_KEY, S4_SECRET_KEY, S4_ENDPOINT_URL, S4_MEDIA_BUCKET and

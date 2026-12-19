@@ -133,7 +133,7 @@ tests:
             value: 4G
       - equal:
           path: spec.template.spec.initContainers[0].image
-          value: ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/storage:12.4-sha
+          value: ghcr.io/sharmasecureservicesusa/jellyfin-k8s-mergerfs/storage:sha-6e74940
 
   - it: keeps jellyfin unprivileged with HostToContainer and /health probes
     set:
