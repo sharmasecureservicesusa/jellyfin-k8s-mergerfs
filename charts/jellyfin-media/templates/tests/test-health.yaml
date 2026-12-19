@@ -16,5 +16,14 @@ spec:
       args:
         - |
           set -eu
-          body="$(curl -fsS http://{{ include "jellyfin-media.fullname" . }}:{{ .Values.service.port }}/health)"
-          [ "$body" = "Healthy" ]
+          # Jellyfin can still be starting (or restarting) when helm test runs.
+          for _ in $(seq 1 30); do
+            body="$(curl -fsS http://{{ include "jellyfin-media.fullname" . }}:{{ .Values.service.port }}/health 2>/dev/null || true)"
+            if [ "$body" = "Healthy" ]; then
+              printf 'Jellyfin /health is Healthy\n'
+              exit 0
+            fi
+            sleep 2
+          done
+          printf 'Jellyfin /health did not return Healthy within 60s\n' >&2
+          exit 1

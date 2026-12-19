@@ -195,7 +195,9 @@ sleep 20
 api POST /Library/Refresh 200,204 -
 pass library-refresh
 
-# 7. Bounded poll until the CI movie is indexed.
+# 7. Bounded poll until the CI movie is indexed. A FUSE merge can settle after
+# the first scan; refresh again at most once per minute while polling.
+last_refresh=$(date +%s)
 items_path='/Items?Recursive=true&IncludeItemTypes=Movie'
 if [ -n "$USER_ID" ]; then items_path="${items_path}&userId=${USER_ID}"; fi
 deadline=$(( $(date +%s) + SCAN_TIMEOUT ))
@@ -205,6 +207,11 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   MOVIE_ID=$(jq -r --arg n "$CI_MOVIE_NAME" \
     '[.Items[]? | select(.Name == $n) | .Id] | first // empty' "$API_BODY_FILE")
   [ -z "$MOVIE_ID" ] || break
+  now=$(date +%s)
+  if [ $((now - last_refresh)) -ge 60 ]; then
+    api POST /Library/Refresh 200,204 -
+    last_refresh=$now
+  fi
   sleep 5
 done
 if [ -z "$MOVIE_ID" ]; then
