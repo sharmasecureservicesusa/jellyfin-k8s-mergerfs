@@ -472,28 +472,6 @@ jobs:
           [ -z "$out" ] || { echo "::error::CI movie unexpectedly appeared in S4"; exit 1; }
           printf 'CI movie absent from S4 (=NC branch)\tPASS\n' >> "$DIAG/status.tsv"
 
-      # The app process can still hold a directory cache from before all mergerfs
-      # branches settled; restart it once on the final library view before API.
-      - name: Restart Jellyfin on settled library view
-        run: |
-          set -euo pipefail
-          jf_pod() {
-            kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
-              jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1
-          }
-          before="$(jf_pod)"
-          [ -n "$before" ]
-          kubectl delete pod -n "$NS" "$before" --wait=true --timeout=5m
-          pod=""
-          for _ in $(seq 1 60); do
-            pod="$(jf_pod)"
-            if [ -n "$pod" ] && [ "$pod" != "$before" ] && \
-               kubectl wait --for=condition=Ready "pod/$pod" -n "$NS" --timeout=10m >/dev/null 2>&1; then break; fi
-            sleep 5
-          done
-          [ -n "$pod" ] && [ "$pod" != "$before" ]
-          printf 'Jellyfin restarted on settled library view\tPASS\n' >> "$DIAG/status.tsv"
-
       - name: Verify Jellyfin sees the CI movie in its merged view
         run: |
           set -euo pipefail
@@ -799,7 +777,6 @@ jobs:
             'GHCR pull secret + storage Secret created'
             'Helm install of published OCI chart (--wait --timeout 15m)'
             'Jellyfin restarted on final mergerfs mount'
-            'Jellyfin restarted on settled library view'
             'S4 entries visible in Jellyfin /media view'
             'Mounts: ext4 disk, fuse.rclone S4, fuse.mergerfs /mnt/media + /media'
             'S4 entries visible in /media'
