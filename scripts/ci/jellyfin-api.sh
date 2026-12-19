@@ -167,6 +167,17 @@ pass startup-remote-access
 api POST /Startup/Complete 200,204 -
 pass startup-complete
 
+# /Startup/Complete returns before the server finishes loading; library calls
+# can reply 503 "Jellyfin Server is loading" for a short while afterwards.
+for _ in $(seq 1 30); do
+  api GET /Library/VirtualFolders 200,503 -
+  case "$API_TEXT" in
+    *"Jellyfin Server is loading"*) sleep 2 ;;
+    *) break ;;
+  esac
+done
+pass server-loaded
+
 # 5. Authenticate by name; every later call uses the MediaBrowser token header.
 api POST /Users/AuthenticateByName 200 \
   "{\"Username\":\"ci-admin\",\"Pw\":\"$ADMIN_PASSWORD\"}" \
