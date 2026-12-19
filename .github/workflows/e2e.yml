@@ -187,15 +187,24 @@ jobs:
           }
           pod="$(jf_pod)"
           [ -n "$pod" ]
-          # shellcheck disable=SC2016  # $vars belong to the pod's shell, not this one
-          kubectl exec -n "$NS" "$pod" -c storage -- sh -c '
+          # DOKS/k3s kubectl exec can transiently fail to attach right after a
+          # pod restart; retry the identical assertions a bounded number of times.
+          exec_retry() {
+            for _ in $(seq 1 10); do
+              if "$@"; then return 0; fi
+              sleep 5
+            done
+            return 1
+          }
+          # shellcheck disable=SC2016  # awk $vars belong to the pod's shell, not this one
+          exec_retry kubectl exec -n "$NS" "$pod" -c storage -- sh -c '
             set -eu
             grep -E " /mnt/disk " /proc/mounts | grep -q ext4
             grep -E " /mnt/s4 " /proc/mounts | grep -q fuse.rclone
             grep -E " /mnt/media " /proc/mounts | grep -q fuse.mergerfs
             df -BG /mnt/disk | awk "NR==2 {gsub(/G/, \"\", \$2); if (\$2 < 29) exit 1}"
           '
-          kubectl exec -n "$NS" "$pod" -c jellyfin -- sh -c 'grep -E " /media " /proc/mounts | grep -q fuse.mergerfs'
+          exec_retry kubectl exec -n "$NS" "$pod" -c jellyfin -- sh -c 'grep -E " /media " /proc/mounts | grep -q fuse.mergerfs'
           # Buckets come from the storage container's own Secret-backed env:
           # no secret is ever interpolated into a shell string here.
           # Only the count is logged; the bucket listing itself is never printed.
