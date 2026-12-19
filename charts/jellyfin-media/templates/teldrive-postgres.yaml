@@ -57,14 +57,26 @@ spec:
                   key: POSTGRES_PASSWORD
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
+          # initdb can take longer than the liveness window on slow node disks;
+          # a startup probe keeps liveness/readiness disabled until Postgres is up.
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-U", "teldrive", "-d", "teldrive"]
+            periodSeconds: 5
+            failureThreshold: 60
+            timeoutSeconds: 5
           readinessProbe:
             exec:
               command: ["pg_isready", "-U", "teldrive", "-d", "teldrive"]
             periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
           livenessProbe:
             exec:
               command: ["pg_isready", "-U", "teldrive", "-d", "teldrive"]
             periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
           volumeMounts:
             - name: postgres-data
               mountPath: /var/lib/postgresql/data
