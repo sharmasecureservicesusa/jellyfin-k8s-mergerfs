@@ -156,6 +156,28 @@ jobs:
           printf 'Helm install (--wait --timeout 15m)\tPASS\n' >> diag/status.tsv
 
       # Step 7: mount verification through kubectl exec.
+      # A rebuilt mergerfs mount may not propagate into an already-running
+      # Jellyfin container; restart it on the FINAL mount before library checks.
+      - name: Restart Jellyfin pod on the final mergerfs mount
+        run: |
+          set -euo pipefail
+          jf_pod() {
+            kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
+              jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1
+          }
+          before="$(jf_pod)"
+          [ -n "$before" ]
+          kubectl delete pod -n "$NS" "$before" --wait=true --timeout=5m
+          pod=""
+          for _ in $(seq 1 60); do
+            pod="$(jf_pod)"
+            if [ -n "$pod" ] && [ "$pod" != "$before" ] && \
+               kubectl wait --for=condition=Ready "pod/$pod" -n "$NS" --timeout=10m >/dev/null 2>&1; then break; fi
+            sleep 5
+          done
+          [ -n "$pod" ] && [ "$pod" != "$before" ]
+          printf 'Jellyfin restarted on final mergerfs mount\tPASS\n' >> diag/status.tsv
+
       - name: Verify mounts and S4 merge
         run: |
           set -euo pipefail
@@ -218,6 +240,32 @@ jobs:
           printf 'CI movie absent from S4 (=NC branch)\tPASS\n' >> diag/status.tsv
 
       # Step 9: Jellyfin API flow (wizard, auth, library, scan, direct stream, HLS).
+      - name: Verify Jellyfin sees the CI movie in its merged view
+        run: |
+          set -euo pipefail
+          pod="$(kubectl get pod -n "$NS" -l "app.kubernetes.io/instance=$RELEASE" -o json | \
+            jq -r '.items[] | select(any(.spec.initContainers[]?; .name == "storage")) | .metadata.name' | head -n 1)"
+          [ -n "$pod" ]
+          kubectl exec -n "$NS" "$pod" -c jellyfin -- /bin/sh -c '
+            set -eu
+            ls -ld /media/Movies "/media/Movies/CI Sample (2026)"
+            ls -l "/media/Movies/CI Sample (2026)"
+            ls /media/Movies | head -n 30
+          ' | tee diag/jellyfin-media-view.txt
+          grep -q 'CI Movie (2026).mkv' diag/jellyfin-media-view.txt
+          # shellcheck disable=SC2016  # ${S4_MEDIA_BUCKET} resolves inside the pod
+          mapfile -t s4_entries < <(kubectl exec -n "$NS" "$pod" -c storage -- sh -c 'rclone lsf "s4:${S4_MEDIA_BUCKET}" --max-depth 1 | head -n 20')
+          [ "${#s4_entries[@]}" -gt 0 ] || { echo "::error::no S4 entries to cross-check in Jellyfin view"; exit 1; }
+          for entry in "${s4_entries[@]}"; do
+            [ -n "$entry" ] || continue
+            kubectl exec -n "$NS" "$pod" -c jellyfin -- test -e "/media/$entry" || {
+                echo "::error::S4 top-level entry not visible in Jellyfin /media (count-only check)"
+                exit 1
+              }
+          done
+          printf 'S4 entries visible in Jellyfin /media view\tPASS\n' >> diag/status.tsv
+          printf 'CI movie visible in Jellyfin /media view\tPASS\n' >> diag/status.tsv
+
       - name: Jellyfin API flow
         env:
           RUN_ID: ${{ github.run_id }}
@@ -435,10 +483,13 @@ jobs:
             'Local storage image imported into k3s'
             'Storage Secret created (S4 + optional teldrive key)'
             'Helm install (--wait --timeout 15m)'
+            'Jellyfin restarted on final mergerfs mount'
+            'S4 entries visible in Jellyfin /media view'
             'Mounts: ext4 disk, fuse.rclone S4, fuse.mergerfs /mnt/media + /media'
             'S4 entries visible in /media'
             'CI movie present on local disk'
             'CI movie absent from S4 (=NC branch)'
+            'CI movie visible in Jellyfin /media view'
             'Jellyfin API: wizard, auth, scan, direct stream, HLS'
             'Teldrive server Ready + /health/ready 200'
             'Teldrive branch untested (degraded mode verified)'
