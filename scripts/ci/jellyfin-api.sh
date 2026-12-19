@@ -167,17 +167,6 @@ pass startup-remote-access
 api POST /Startup/Complete 200,204 -
 pass startup-complete
 
-# /Startup/Complete returns before the server finishes loading; library calls
-# can reply 503 "Jellyfin Server is loading" for a short while afterwards.
-for _ in $(seq 1 30); do
-  api GET /Library/VirtualFolders 200,503 -
-  case "$API_TEXT" in
-    *"Jellyfin Server is loading"*) sleep 2 ;;
-    *) break ;;
-  esac
-done
-pass server-loaded
-
 # 5. Authenticate by name; every later call uses the MediaBrowser token header.
 api POST /Users/AuthenticateByName 200 \
   "{\"Username\":\"ci-admin\",\"Pw\":\"$ADMIN_PASSWORD\"}" \
@@ -187,6 +176,17 @@ USER_ID=$(jq -r '.User.Id // empty' "$API_BODY_FILE")
 [ -n "$AUTH_TOKEN" ] || fail "authentication returned no AccessToken"
 mask_secret "$AUTH_TOKEN"
 pass authenticate
+
+# /Startup/Complete returns before the server finishes loading; authenticated
+# library calls can reply 503 "Jellyfin Server is loading" briefly afterwards.
+for _ in $(seq 1 30); do
+  api GET /Library/VirtualFolders 200,503 -
+  case "$API_TEXT" in
+    *"Jellyfin Server is loading"*) sleep 2 ;;
+    *) break ;;
+  esac
+done
+pass server-loaded
 
 # 6. Add the /media/Movies library (returns 204).
 api POST '/Library/VirtualFolders?name=Movies&collectionType=movies&paths=/media/Movies&refreshLibrary=true' \
