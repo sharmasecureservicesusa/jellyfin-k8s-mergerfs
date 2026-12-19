@@ -37,6 +37,13 @@ spec:
         {{- include "jellyfin-media.labels" . | nindent 8 }}
         app.kubernetes.io/component: teldrive-db
     spec:
+      # postgres:16-alpine's postgres user is uid/gid 70. Running as that user
+      # avoids the image's gosu privilege drop, which AppArmor-denied signals
+      # can break on k3s nodes (initdb never starts, no logs, pg_isready fails).
+      securityContext:
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
       containers:
         - name: postgres
           image: "{{ .Values.teldrive.postgres.image.repository }}:{{ .Values.teldrive.postgres.image.tag }}"
