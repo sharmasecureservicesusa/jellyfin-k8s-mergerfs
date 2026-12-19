@@ -365,6 +365,15 @@ jobs:
           mkdir -p diag
           kubectl get all,pv,pvc -A > diag/kubectl-get-all.txt 2>&1 || true
           kubectl describe pod -A > diag/describe-pods.txt 2>&1 || true
+          kubectl get events -A --sort-by=.lastTimestamp > diag/events.txt 2>&1 || true
+          # In-pod Postgres state, needed when the startup probe never passes.
+          kubectl exec -n "$NS" jf-teldrive-db-0 -c postgres -- /bin/sh -c '
+            pg_isready -U teldrive -d teldrive
+            df -h
+            ls -la /var/lib/postgresql/data
+            ls -la /var/lib/postgresql/data/pgdata 2>/dev/null | head -n 40
+            cat /var/lib/postgresql/data/pgdata/postmaster.pid 2>/dev/null || true
+          ' > diag/postgres-debug.txt 2>&1 || true
           kubectl get pod -n "$NS" -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' > diag/pods.txt 2>&1 || true
           if [ -s diag/pods.txt ]; then
             while IFS= read -r pod; do
