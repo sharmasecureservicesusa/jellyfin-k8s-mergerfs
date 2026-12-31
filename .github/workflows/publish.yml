@@ -2,13 +2,7 @@ name: Publish
 
 # Build/test -> deploy chain: CI green on main starts this workflow (E2E also
 # starts from CI, independently). workflow_dispatch allows a manual republish.
-on:
-  workflow_run:
-    workflows: ["CI"]
-    types: [completed]
-    branches: [main]
-  workflow_dispatch:
-
+on: workflow_dispatch
 concurrency:
   group: publish-${{ github.event.workflow_run.head_sha || github.sha }}
   cancel-in-progress: false
