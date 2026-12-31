@@ -4,25 +4,7 @@ name: Cleanup DOKS
 # E2E DOKS run. workflow_run cannot be used here: CI -> Publish -> E2E DOKS
 # already reaches GitHub's three-level workflow_run chain limit, so the
 # automatic post-run sweep lives in e2e-doks.yml's cleanup job instead.
-on:
-  workflow_dispatch:
-    inputs:
-      cluster:
-        description: Exact cluster name to delete (empty -> all jf-doks-e2e-* clusters)
-        type: string
-        required: false
-        default: ""
-      purge_all_billable:
-        description: Also delete all billable leftovers account-wide, not just E2E-owned ones
-        type: boolean
-        required: false
-        default: false
-      dry_run:
-        description: Report deletions without deleting anything
-        type: boolean
-        required: false
-        default: false
-
+on: workflow_dispatch
 concurrency:
   group: doks-cleanup
   cancel-in-progress: false
