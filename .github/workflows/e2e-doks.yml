@@ -11,38 +11,7 @@ name: E2E DOKS
 #
 # doctl deletion is non-interactive by DOCTL_INTERACTIVE=false and explicitly
 # destructive with --dangerous (also removes associated LBs/volumes/snapshots).
-on:
-  workflow_dispatch:
-    inputs:
-      chart_version:
-        description: Published chart version to test (empty -> latest publish or OCI chart version)
-        type: string
-        required: false
-        default: ""
-      region:
-        description: DOKS region
-        type: string
-        required: false
-        default: sfo3
-      size:
-        description: DOKS worker node size (paid)
-        type: string
-        required: false
-        default: s-4vcpu-8gb
-      doks_version:
-        description: DOKS Kubernetes version slug (empty -> doctl latest)
-        type: string
-        required: false
-        default: ""
-      keep_debug:
-        description: Keep diagnostic artifacts (does NOT skip paid cluster teardown)
-        type: boolean
-        default: false
-  workflow_run:
-    workflows: ["Publish"]
-    types: [completed]
-    branches: [main]
-
+on: workflow_dispatch
 concurrency:
   group: doks-e2e-${{ github.event.workflow_run.head_sha || github.sha }}
   # Never cancel a run while a paid cluster may exist.
