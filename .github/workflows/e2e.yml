@@ -1,17 +1,6 @@
 name: E2E
 
-on:
-  workflow_dispatch:
-    inputs:
-      keep_debug:
-        description: Keep diagnostic artifacts and skip teardown
-        type: boolean
-        default: false
-  workflow_run:
-    workflows: ["CI"]
-    types: [completed]
-    branches: [main]
-
+on: workflow_dispatch
 permissions:
   contents: read
 
